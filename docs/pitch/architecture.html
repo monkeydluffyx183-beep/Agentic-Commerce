@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Commerce Architecture</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;700&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<style>
+  /* ---- tokens: complete light palette ---- */
+  :root{
+    --ground:#F6F7F9;
+    --surface:#FFFFFF;
+    --surface-2:#EDEFF3;
+    --ink:#151A24;
+    --muted:#5D6779;
+    --hairline:#D8DDE5;
+    --accent:#C77A22;
+    --accent-soft:#F5E7D4;
+    --ok:#2C7A57;
+    --deny:#B33A2B;
+  }
+  @media (prefers-color-scheme: dark){
+    :root:not([data-theme="light"]){
+      --ground:#0D1117;
+      --surface:#151B24;
+      --surface-2:#1C232E;
+      --ink:#E8ECF2;
+      --muted:#8B97AA;
+      --hairline:#28313E;
+      --accent:#E0A050;
+      --accent-soft:#2A2114;
+      --ok:#4FB286;
+      --deny:#E0705F;
+    }
+  }
+  :root[data-theme="dark"]{
+    --ground:#0D1117;
+    --surface:#151B24;
+    --surface-2:#1C232E;
+    --ink:#E8ECF2;
+    --muted:#8B97AA;
+    --hairline:#28313E;
+    --accent:#E0A050;
+    --accent-soft:#2A2114;
+    --ok:#4FB286;
+    --deny:#E0705F;
+  }
+
+  *{box-sizing:border-box}
+  html{-webkit-text-size-adjust:100%}
+  body{
+    margin:0;
+    background:var(--ground);
+    color:var(--ink);
+    font-family:"IBM Plex Sans",ui-sans-serif,system-ui,sans-serif;
+    font-size:16px;
+    line-height:1.6;
+    -webkit-font-smoothing:antialiased;
+  }
+  .wrap{max-width:1120px;margin:0 auto;padding:56px 28px 96px}
+  .col{max-width:68ch}
+
+  .eyebrow{
+    font-family:"IBM Plex Mono",ui-monospace,monospace;
+    font-size:11px;letter-spacing:.14em;text-transform:uppercase;
+    color:var(--muted);margin:0 0 14px;
+  }
+  h1{
+    font-family:Archivo,ui-sans-serif,sans-serif;font-weight:700;
+    font-size:clamp(30px,4.4vw,44px);line-height:1.08;letter-spacing:-.02em;
+    margin:0 0 16px;text-wrap:balance;
+  }
+  h2{
+    font-family:Archivo,ui-sans-serif,sans-serif;font-weight:600;
+    font-size:clamp(19px,2.3vw,23px);line-height:1.2;letter-spacing:-.01em;
+    margin:0 0 10px;text-wrap:balance;
+  }
+  .lede{font-size:18px;color:var(--muted);margin:0 0 8px}
+  p{margin:0 0 16px}
+  .rule{height:1px;background:var(--hairline);border:0;margin:44px 0}
+
+  /* ---- figures ---- */
+  figure{margin:0}
+  .fig{margin:40px 0 0}
+  .fig-head{display:flex;flex-direction:column;gap:6px;margin-bottom:18px}
+  .fig-num{
+    font-family:"IBM Plex Mono",ui-monospace,monospace;
+    font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--accent);
+  }
+  .canvas{
+    background:var(--surface);
+    border:1px solid var(--hairline);
+    border-radius:3px;
+    padding:20px;
+    overflow-x:auto;
+  }
+  .canvas svg{display:block;width:100%;min-width:640px;height:auto;color:var(--ink)}
+  figcaption{
+    margin-top:14px;color:var(--muted);font-size:14.5px;line-height:1.55;max-width:74ch;
+  }
+
+  /* ---- svg element classes (page CSS, not inside the svg) ---- */
+  .b{fill:var(--surface);stroke:var(--hairline);stroke-width:1.5}
+  .b-alt{fill:var(--surface-2);stroke:var(--hairline);stroke-width:1.25}
+  .b-dash{fill:var(--surface);stroke:var(--muted);stroke-width:1.5;stroke-dasharray:5 4;opacity:.9}
+  .b-acc{fill:var(--accent-soft);stroke:var(--accent);stroke-width:2}
+  .b-ok{fill:var(--surface);stroke:var(--ok);stroke-width:2}
+  .b-deny{fill:var(--surface);stroke:var(--deny);stroke-width:2}
+
+  .t{fill:currentColor;font-family:"IBM Plex Sans",sans-serif;font-size:13px;font-weight:600}
+  .t-sm{fill:currentColor;font-family:"IBM Plex Sans",sans-serif;font-size:10.5px;opacity:.72}
+  .t-code{fill:currentColor;font-family:"IBM Plex Mono",monospace;font-size:12.5px;font-weight:500}
+  .t-lab{
+    fill:currentColor;font-family:"IBM Plex Mono",monospace;font-size:10px;
+    letter-spacing:.1em;text-transform:uppercase;opacity:.5;
+  }
+  .t-arw{fill:currentColor;font-family:"IBM Plex Mono",monospace;font-size:9.5px;opacity:.62}
+  .t-acc{fill:var(--accent);font-family:"IBM Plex Mono",monospace;font-size:9.5px}
+  .t-ok{fill:var(--ok);font-family:"IBM Plex Sans",sans-serif;font-size:13px;font-weight:600}
+  .t-deny{fill:var(--deny);font-family:"IBM Plex Sans",sans-serif;font-size:13px;font-weight:600}
+
+  .a{stroke:currentColor;stroke-width:1.5;fill:none;opacity:.72}
+  .a-acc{stroke:var(--accent);stroke-width:2;fill:none}
+  .a-ok{stroke:var(--ok);stroke-width:1.75;fill:none}
+  .a-deny{stroke:var(--deny);stroke-width:1.75;fill:none}
+  .a-dash{stroke:currentColor;stroke-width:1.5;fill:none;opacity:.4;stroke-dasharray:5 4}
+  .a-dash-deny{stroke:var(--deny);stroke-width:1.5;fill:none;stroke-dasharray:5 4;opacity:.8}
+
+  .m{fill:currentColor;opacity:.72}
+  .m-acc{fill:var(--accent)}
+  .m-ok{fill:var(--ok)}
+  .m-deny{fill:var(--deny)}
+
+  /* ---- pitch mapping table ---- */
+  .map{width:100%;border-collapse:collapse;margin:8px 0 0;font-size:14.5px}
+  .map th,.map td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--hairline);vertical-align:top}
+  .map th{
+    font-family:"IBM Plex Mono",monospace;font-size:10.5px;letter-spacing:.1em;
+    text-transform:uppercase;color:var(--muted);font-weight:500;
+  }
+  .map td:first-child{
+    font-family:"IBM Plex Mono",monospace;font-size:12.5px;color:var(--accent);white-space:nowrap;
+  }
+  .map-wrap{overflow-x:auto}
+
+  a{color:var(--accent);text-decoration-thickness:1px;text-underline-offset:2px}
+  a:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+  @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+</head>
+<body>
+
+<!-- shared arrowhead markers, referenced by every figure -->
+<svg aria-hidden="true" focusable="false" style="position:absolute;width:0;height:0;overflow:hidden">
+  <defs>
+    <marker id="arw" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="8" markerHeight="6.4" orient="auto-start-reverse">
+      <polygon class="m" points="0,0 10,4 0,8"></polygon>
+    </marker>
+    <marker id="arwAcc" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="8" markerHeight="6.4" orient="auto-start-reverse">
+      <polygon class="m-acc" points="0,0 10,4 0,8"></polygon>
+    </marker>
+    <marker id="arwOk" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="8" markerHeight="6.4" orient="auto-start-reverse">
+      <polygon class="m-ok" points="0,0 10,4 0,8"></polygon>
+    </marker>
+    <marker id="arwDeny" viewBox="0 0 10 8" refX="9" refY="4" markerWidth="8" markerHeight="6.4" orient="auto-start-reverse">
+      <polygon class="m-deny" points="0,0 10,4 0,8"></polygon>
+    </marker>
+  </defs>
+</svg>
+
+<div class="wrap">
+
+  <header class="col">
+    <p class="eyebrow">Razorpay Buildathon &middot; pitch asset</p>
+    <h1>Agent Commerce Architecture</h1>
+    <p class="lede">Five diagrams, each making one claim. The through-line: the AI proposes, deterministic code decides, and a human owns every irreversible step.</p>
+  </header>
+
+  <hr class="rule">
+
+  <!-- ================= FIGURE 1 ================= -->
+  <section class="fig">
+    <div class="fig-head col">
+      <span class="fig-num">Figure 01 &middot; the choke point</span>
+      <h2>Every agent action passes through one gate</h2>
+      <p>There is exactly one path from the model to anything real. It runs through <code class="t-code">execute_tool</code>, which validates the arguments, checks what the agent was granted, and runs the policy engine — before any commerce code executes.</p>
+    </div>
+
+    <figure>
+      <div class="canvas">
+        <svg viewBox="0 0 1000 660" role="img"
+             aria-label="Layered diagram: people talk to an LLM agent, which proposes a tool call; the call passes through a single choke point with three gates — validate input, check scope, evaluate policy — which either denies and audits the call, or allows it into the commerce layer; the commerce layer reads and writes Shopify directly, but any payment request detours through a human approval step with a pinned checkout fingerprint before Razorpay is allowed to charge.">
+
+          <!-- band 1: people -->
+          <text class="t-lab" x="180" y="40">People</text>
+          <rect class="b" x="180" y="52" width="175" height="56" rx="2"></rect>
+          <text class="t" x="267" y="76" text-anchor="middle">Customer</text>
+          <text class="t-sm" x="267" y="93" text-anchor="middle">shops by chatting</text>
+          <rect class="b" x="385" y="52" width="175" height="56" rx="2"></rect>
+          <text class="t" x="472" y="76" text-anchor="middle">Store admin</text>
+          <text class="t-sm" x="472" y="93" text-anchor="middle">sets the rules</text>
+          <line class="a" x1="267" y1="108" x2="267" y2="145" marker-end="url(#arw)"></line>
+          <line class="a" x1="472" y1="108" x2="472" y2="145" marker-end="url(#arw)"></line>
+
+          <!-- band 2: the model -->
+          <text class="t-lab" x="180" y="139">Untrusted</text>
+          <rect class="b-dash" x="180" y="150" width="380" height="66" rx="2"></rect>
+          <text class="t" x="370" y="177" text-anchor="middle">LLM agent</text>
+          <text class="t-sm" x="370" y="196" text-anchor="middle">proposes a tool call &mdash; decides nothing</text>
+          <line class="a" x1="370" y1="216" x2="370" y2="263" marker-end="url(#arw)"></line>
+          <text class="t-arw" x="382" y="244">proposes</text>
+
+          <!-- band 3: the gate -->
+          <rect class="b-acc" x="150" y="268" width="440" height="140" rx="2"></rect>
+          <text class="t-code" x="370" y="293" text-anchor="middle">mcp.tools.execute_tool</text>
+          <text class="t-sm" x="370" y="311" text-anchor="middle">one choke point &mdash; every call, no exceptions</text>
+          <rect class="b-alt" x="166" y="326" width="132" height="52" rx="2"></rect>
+          <text class="t" x="232" y="348" text-anchor="middle" font-size="11.5">1 &middot; Validate</text>
+          <text class="t-sm" x="232" y="366" text-anchor="middle" font-size="9.5">strict schema</text>
+          <rect class="b-alt" x="306" y="326" width="132" height="52" rx="2"></rect>
+          <text class="t" x="372" y="348" text-anchor="middle" font-size="11.5">2 &middot; Scope</text>
+          <text class="t-sm" x="372" y="366" text-anchor="middle" font-size="9.5">what it may touch</text>
+          <rect class="b-alt" x="446" y="326" width="132" height="52" rx="2"></rect>
+          <text class="t" x="512" y="348" text-anchor="middle" font-size="11.5">3 &middot; Policy</text>
+          <text class="t-sm" x="512" y="366" text-anchor="middle" font-size="9.5">limits + thresholds</text>
+          <text class="t-sm" x="370" y="397" text-anchor="middle" font-size="10">deterministic code &mdash; not the model&rsquo;s judgment</text>
+
+          <!-- denied branch -->
+          <rect class="b-deny" x="20" y="326" width="112" height="52" rx="2"></rect>
+          <text class="t-deny" x="76" y="348" text-anchor="middle">Denied</text>
+          <text class="t-sm" x="76" y="366" text-anchor="middle" font-size="9.5">+ audited</text>
+          <line class="a-deny" x1="150" y1="352" x2="137" y2="352" marker-end="url(#arwDeny)"></line>
+
+          <!-- gate -> commerce -->
+          <line class="a" x1="370" y1="408" x2="370" y2="447" marker-end="url(#arw)"></line>
+          <text class="t-arw" x="382" y="431">allowed</text>
+
+          <!-- band 4: commerce -->
+          <text class="t-lab" x="180" y="440">Commerce logic</text>
+          <rect class="b" x="180" y="452" width="380" height="56" rx="2"></rect>
+          <text class="t" x="370" y="476" text-anchor="middle" font-size="12.5">cart &middot; checkout &middot; orders &middot; campaigns</text>
+          <text class="t-sm" x="370" y="494" text-anchor="middle" font-size="10">amounts read from Shopify, never from the model</text>
+
+          <!-- commerce -> shopify -->
+          <line class="a" x1="290" y1="508" x2="290" y2="551" marker-end="url(#arw)"></line>
+          <text class="t-arw" x="300" y="534">catalog &middot; order</text>
+
+          <!-- commerce -> human (money detour) -->
+          <line class="a-acc" x1="560" y1="480" x2="695" y2="480" marker-end="url(#arwAcc)"></line>
+          <text class="t-acc" x="628" y="470" text-anchor="middle">payment requested</text>
+
+          <!-- band 5: systems of record -->
+          <text class="t-lab" x="180" y="546">System of record</text>
+          <rect class="b" x="180" y="556" width="180" height="62" rx="2"></rect>
+          <text class="t" x="270" y="581" text-anchor="middle">Shopify</text>
+          <text class="t-sm" x="270" y="599" text-anchor="middle">products &middot; orders</text>
+          <rect class="b" x="380" y="556" width="180" height="62" rx="2"></rect>
+          <text class="t" x="470" y="581" text-anchor="middle">Razorpay</text>
+          <text class="t-sm" x="470" y="599" text-anchor="middle">test-mode payments</text>
+
+          <!-- human in the loop -->
+          <text class="t-lab" x="700" y="418">Human in the loop</text>
+          <rect class="b-acc" x="700" y="430" width="250" height="100" rx="2"></rect>
+          <text class="t" x="825" y="458" text-anchor="middle">You approve</text>
+          <text class="t-sm" x="825" y="477" text-anchor="middle">checkout fingerprint pinned</text>
+          <text class="t-sm" x="825" y="495" text-anchor="middle">price moves &rarr; approval dies</text>
+          <polyline class="a-acc" points="825,530 825,587 566,587" marker-end="url(#arwAcc)"></polyline>
+          <text class="t-acc" x="694" y="604" text-anchor="middle">approved &rarr; charge allowed</text>
+        </svg>
+      </div>
+      <figcaption>The money path is the only one that detours. Reads of the catalog go straight through; a charge cannot reach Razorpay without passing the human approval step first.</figcaption>
+    </figure>
+  </section>
+
+  <hr class="rule">
+
+  <!-- ================= FIGURE 2 ================= -->
+  <section class="fig">
+    <div class="fig-head col">
+      <span class="fig-num">Figure 02 &middot; the stale-approval problem</span>
+      <h2>An approval is bound to an exact cart, not to a moment</h2>
+      <p>Approving a purchase pins a fingerprint of the whole checkout &mdash; merchant, currency, total, line items. Payment re-checks it. The two rows below differ by one event, and that one event is enough to kill the approval.</p>
+    </div>
+
+    <figure>
+      <div class="canvas">
+        <svg viewBox="0 0 850 280" role="img"
+             aria-label="Two timelines compared. In the first, a checkout is created with fingerprint a1b2, the user approves and the approval is pinned to a1b2, the payment attempt re-checks and still finds a1b2, and the charge is allowed. In the second, the same first two steps occur, but then the price changes and the fingerprint becomes 9f3c, so the payment is blocked and the user must approve again.">
+
+          <!-- row A -->
+          <text class="t-lab" x="20" y="52">If nothing changed</text>
+          <rect class="b" x="20" y="68" width="170" height="56" rx="2"></rect>
+          <text class="t" x="105" y="91" text-anchor="middle" font-size="12">Checkout created</text>
+          <text class="t-sm" x="105" y="109" text-anchor="middle" font-size="9.5">fingerprint a1b2</text>
+          <line class="a" x1="190" y1="96" x2="221" y2="96" marker-end="url(#arw)"></line>
+          <rect class="b-acc" x="226" y="68" width="170" height="56" rx="2"></rect>
+          <text class="t" x="311" y="91" text-anchor="middle" font-size="12">You approve</text>
+          <text class="t-sm" x="311" y="109" text-anchor="middle" font-size="9.5">pinned to a1b2</text>
+          <line class="a" x1="396" y1="96" x2="427" y2="96" marker-end="url(#arw)"></line>
+          <rect class="b" x="432" y="68" width="170" height="56" rx="2"></rect>
+          <text class="t" x="517" y="91" text-anchor="middle" font-size="12">Pay attempt</text>
+          <text class="t-sm" x="517" y="109" text-anchor="middle" font-size="9.5">re-check: a1b2 matches</text>
+          <line class="a-ok" x1="602" y1="96" x2="633" y2="96" marker-end="url(#arwOk)"></line>
+          <rect class="b-ok" x="638" y="68" width="170" height="56" rx="2"></rect>
+          <text class="t-ok" x="723" y="91" text-anchor="middle" font-size="12">Charged</text>
+          <text class="t-sm" x="723" y="109" text-anchor="middle" font-size="9.5">payment allowed</text>
+
+          <!-- row B -->
+          <text class="t-lab" x="20" y="172">If the price moved</text>
+          <rect class="b" x="20" y="188" width="170" height="56" rx="2"></rect>
+          <text class="t" x="105" y="211" text-anchor="middle" font-size="12">Checkout created</text>
+          <text class="t-sm" x="105" y="229" text-anchor="middle" font-size="9.5">fingerprint a1b2</text>
+          <line class="a" x1="190" y1="216" x2="221" y2="216" marker-end="url(#arw)"></line>
+          <rect class="b-acc" x="226" y="188" width="170" height="56" rx="2"></rect>
+          <text class="t" x="311" y="211" text-anchor="middle" font-size="12">You approve</text>
+          <text class="t-sm" x="311" y="229" text-anchor="middle" font-size="9.5">pinned to a1b2</text>
+          <line class="a" x1="396" y1="216" x2="427" y2="216" marker-end="url(#arw)"></line>
+          <rect class="b-dash" x="432" y="188" width="170" height="56" rx="2"></rect>
+          <text class="t" x="517" y="211" text-anchor="middle" font-size="12">Price changes</text>
+          <text class="t-sm" x="517" y="229" text-anchor="middle" font-size="9.5">fingerprint now 9f3c</text>
+          <line class="a-deny" x1="602" y1="216" x2="633" y2="216" marker-end="url(#arwDeny)"></line>
+          <rect class="b-deny" x="638" y="188" width="170" height="56" rx="2"></rect>
+          <text class="t-deny" x="723" y="211" text-anchor="middle" font-size="12">Blocked</text>
+          <text class="t-sm" x="723" y="229" text-anchor="middle" font-size="9.5">must approve again</text>
+        </svg>
+      </div>
+      <figcaption>Nobody gets charged a price they did not agree to. The check is mechanical &mdash; a hash comparison, not a judgment call, and it runs on every payment attempt.</figcaption>
+    </figure>
+  </section>
+
+  <hr class="rule">
+
+  <!-- ================= FIGURE 3 ================= -->
+  <section class="fig">
+    <div class="fig-head col">
+      <span class="fig-num">Figure 03 &middot; two agents, zero overlap</span>
+      <h2>A shopper agent cannot run campaigns. A growth agent cannot spend.</h2>
+      <p>Both personas run through the same loop and the same gate. What separates them is the scope set on their grant &mdash; and the two sets have nothing in common, so neither can reach the other&rsquo;s tools.</p>
+    </div>
+
+    <figure>
+      <div class="canvas">
+        <svg viewBox="0 0 900 340" role="img"
+             aria-label="Two agents at the top: a shopper agent with cart, checkout and payment scopes, and a merchant companion agent with analytics, campaign and data scopes. Each has a solid allowed arrow down to its own tool group — commerce tools and growth tools respectively. Two dashed crossing arrows show the shopper reaching for growth tools and the companion reaching for commerce tools; both are blocked at the crossing point by the scope check.">
+
+          <rect class="b" x="60" y="40" width="320" height="84" rx="2"></rect>
+          <text class="t" x="220" y="70" text-anchor="middle">Shopper agent</text>
+          <text class="t-sm" x="220" y="90" text-anchor="middle">buys on a customer&rsquo;s behalf</text>
+          <text class="t-arw" x="220" y="109" text-anchor="middle">cart &middot; checkout &middot; payment</text>
+
+          <rect class="b" x="520" y="40" width="320" height="84" rx="2"></rect>
+          <text class="t" x="680" y="70" text-anchor="middle">Merchant companion</text>
+          <text class="t-sm" x="680" y="90" text-anchor="middle">grows the store</text>
+          <text class="t-arw" x="680" y="109" text-anchor="middle">analytics &middot; campaign &middot; data</text>
+
+          <!-- allowed verticals -->
+          <line class="a-ok" x1="180" y1="124" x2="180" y2="231" marker-end="url(#arwOk)"></line>
+          <text class="t-arw" x="190" y="182">allowed</text>
+          <line class="a-ok" x1="720" y1="124" x2="720" y2="231" marker-end="url(#arwOk)"></line>
+          <text class="t-arw" x="730" y="182">allowed</text>
+
+          <!-- blocked diagonals, crossing at centre -->
+          <line class="a-dash-deny" x1="380" y1="106" x2="520" y2="238"></line>
+          <line class="a-dash-deny" x1="520" y1="106" x2="380" y2="238"></line>
+          <rect class="b-deny" x="396" y="150" width="108" height="46" rx="2"></rect>
+          <text class="t-deny" x="450" y="171" text-anchor="middle" font-size="11.5">blocked</text>
+          <text class="t-sm" x="450" y="187" text-anchor="middle" font-size="9">by scope check</text>
+
+          <rect class="b" x="60" y="236" width="320" height="76" rx="2"></rect>
+          <text class="t" x="220" y="266" text-anchor="middle">Commerce tools</text>
+          <text class="t-sm" x="220" y="286" text-anchor="middle">search &middot; cart &middot; checkout &middot; pay</text>
+
+          <rect class="b" x="520" y="236" width="320" height="76" rx="2"></rect>
+          <text class="t" x="680" y="266" text-anchor="middle">Growth tools</text>
+          <text class="t-sm" x="680" y="286" text-anchor="middle">insights &middot; segments &middot; campaigns</text>
+        </svg>
+      </div>
+      <figcaption>The block is enforced in code at the gate, not requested in a prompt. Narrowing which tools a model is shown is a convenience; the scope check is the boundary.</figcaption>
+    </figure>
+  </section>
+
+  <hr class="rule">
+
+  <!-- ================= FIGURE 4 ================= -->
+  <section class="fig">
+    <div class="fig-head col">
+      <span class="fig-num">Figure 04 &middot; campaign lifecycle</span>
+      <h2>The agent drafts. You are the only one who can act.</h2>
+      <p>A growth campaign becomes a real Shopify discount code only after a human clicks through two separate steps &mdash; and it can be pulled back just as deliberately.</p>
+    </div>
+
+    <figure>
+      <div class="canvas">
+        <svg viewBox="0 0 850 220" role="img"
+             aria-label="Campaign state chain: draft, created by the agent, moves to admin approved when you approve, then to active when you run it, then to reversed when you reverse it. From draft a branch leads to rejected when you reject; from admin approved a branch leads to failed if Shopify errors.">
+
+          <text class="t-lab" x="40" y="24">Campaign lifecycle &mdash; who can do what</text>
+
+          <text class="t-arw" x="110" y="54" text-anchor="middle">agent creates this</text>
+          <rect class="b" x="40" y="64" width="140" height="54" rx="2"></rect>
+          <text class="t" x="110" y="96" text-anchor="middle" font-size="12.5">draft</text>
+
+          <line class="a-acc" x1="180" y1="91" x2="245" y2="91" marker-end="url(#arwAcc)"></line>
+          <text class="t-acc" x="213" y="82" text-anchor="middle">you approve</text>
+
+          <rect class="b-acc" x="250" y="64" width="140" height="54" rx="2"></rect>
+          <text class="t" x="320" y="96" text-anchor="middle" font-size="12.5">admin&nbsp;approved</text>
+
+          <line class="a-acc" x1="390" y1="91" x2="455" y2="91" marker-end="url(#arwAcc)"></line>
+          <text class="t-acc" x="423" y="82" text-anchor="middle">you run it</text>
+
+          <rect class="b-ok" x="460" y="64" width="140" height="54" rx="2"></rect>
+          <text class="t-ok" x="530" y="96" text-anchor="middle" font-size="12.5">active</text>
+
+          <line class="a-acc" x1="600" y1="91" x2="665" y2="91" marker-end="url(#arwAcc)"></line>
+          <text class="t-acc" x="633" y="82" text-anchor="middle">you reverse</text>
+
+          <rect class="b" x="670" y="64" width="140" height="54" rx="2"></rect>
+          <text class="t" x="740" y="90" text-anchor="middle" font-size="12.5">reversed</text>
+          <text class="t-sm" x="740" y="106" text-anchor="middle" font-size="9">code stops working</text>
+
+          <line class="a-deny" x1="110" y1="118" x2="110" y2="143" marker-end="url(#arwDeny)"></line>
+          <text class="t-arw" x="120" y="136">you reject</text>
+          <rect class="b-deny" x="40" y="148" width="140" height="44" rx="2"></rect>
+          <text class="t-deny" x="110" y="175" text-anchor="middle" font-size="12">rejected</text>
+
+          <line class="a-deny" x1="320" y1="118" x2="320" y2="143" marker-end="url(#arwDeny)"></line>
+          <text class="t-arw" x="330" y="136">Shopify errored</text>
+          <rect class="b-deny" x="250" y="148" width="140" height="44" rx="2"></rect>
+          <text class="t-deny" x="320" y="175" text-anchor="middle" font-size="12">failed</text>
+        </svg>
+      </div>
+      <figcaption>Every amber transition is a human click. The agent can propose a campaign and nothing more &mdash; there is deliberately no tool that promotes a draft or reverses a live one.</figcaption>
+    </figure>
+  </section>
+
+  <hr class="rule">
+
+  <!-- ================= FIGURE 5 ================= -->
+  <section class="fig">
+    <div class="fig-head col">
+      <span class="fig-num">Figure 05 &middot; protocol-ready</span>
+      <h2>The gate is the durable part</h2>
+      <p>MCP is how agents reach us today. Google&rsquo;s AP2 and the Stripe&ndash;OpenAI ACP are standardising the same conversation at the payment layer. They arrive at the same decision engine &mdash; adopting them is an integration, not a rewrite.</p>
+    </div>
+
+    <figure>
+      <div class="canvas">
+        <svg viewBox="0 0 880 290" role="img"
+             aria-label="Three inbound protocol lanes on the left — MCP wired today with a solid box, and AP2 mandates and ACP checkout as dashed boxes designed for but not yet wired — all converge on the same policy gate in the centre, which connects unchanged to the Shopify and Razorpay core on the right.">
+
+          <text class="t-lab" x="30" y="30">Inbound protocol</text>
+
+          <rect class="b" x="30" y="44" width="190" height="52" rx="2"></rect>
+          <text class="t" x="125" y="66" text-anchor="middle" font-size="12.5">MCP</text>
+          <text class="t-sm" x="125" y="84" text-anchor="middle" font-size="9.5">wired today</text>
+
+          <rect class="b-dash" x="30" y="124" width="190" height="52" rx="2"></rect>
+          <text class="t" x="125" y="146" text-anchor="middle" font-size="12.5">AP2 mandates</text>
+          <text class="t-sm" x="125" y="164" text-anchor="middle" font-size="9.5">designed for</text>
+
+          <rect class="b-dash" x="30" y="204" width="190" height="52" rx="2"></rect>
+          <text class="t" x="125" y="226" text-anchor="middle" font-size="12.5">ACP checkout</text>
+          <text class="t-sm" x="125" y="244" text-anchor="middle" font-size="9.5">designed for</text>
+
+          <line class="a" x1="220" y1="70" x2="325" y2="138" marker-end="url(#arw)"></line>
+          <line class="a-dash" x1="220" y1="150" x2="325" y2="150" marker-end="url(#arw)"></line>
+          <line class="a-dash" x1="220" y1="230" x2="325" y2="162" marker-end="url(#arw)"></line>
+
+          <rect class="b-acc" x="330" y="104" width="220" height="92" rx="2"></rect>
+          <text class="t" x="440" y="138" text-anchor="middle">Same policy gate</text>
+          <text class="t-sm" x="440" y="158" text-anchor="middle">validate &middot; scope &middot; policy</text>
+          <text class="t-sm" x="440" y="176" text-anchor="middle" font-size="9.5">plus approval &amp; audit</text>
+
+          <line class="a" x1="550" y1="150" x2="635" y2="150" marker-end="url(#arw)"></line>
+          <text class="t-arw" x="592" y="141" text-anchor="middle">unchanged</text>
+
+          <rect class="b" x="640" y="116" width="210" height="68" rx="2"></rect>
+          <text class="t" x="745" y="145" text-anchor="middle">Shopify + Razorpay</text>
+          <text class="t-sm" x="745" y="164" text-anchor="middle">systems of record</text>
+        </svg>
+      </div>
+      <figcaption>Dashed lanes are designed-for, not yet wired &mdash; stated plainly so the claim survives scrutiny. The point is that the trust layer does not move when the transport does.</figcaption>
+    </figure>
+  </section>
+
+  <hr class="rule">
+
+  <!-- ================= USING THESE ================= -->
+  <section class="col">
+    <h2>Using these in the five-minute pitch</h2>
+    <p>Each figure maps to a scene in <code class="t-code">script.md</code>. Show the figure, then cut to the live product &mdash; the diagram sets up the claim, the demo proves it.</p>
+    <div class="map-wrap">
+      <table class="map">
+        <thead>
+          <tr><th>Figure</th><th>Scene</th><th>The claim it sets up</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>01</td>
+            <td>Scene 3 &mdash; the one-line solution</td>
+            <td>Hold this on screen while you say &ldquo;the agent proposes, a deterministic system decides.&rdquo; It is the whole thesis in one picture.</td>
+          </tr>
+          <tr>
+            <td>02</td>
+            <td>Scene 5 &mdash; the approval moment</td>
+            <td>Cut to this the instant the demo stops for approval. It answers the &ldquo;what if the price changes&rdquo; question before a judge asks it.</td>
+          </tr>
+          <tr>
+            <td>03</td>
+            <td>Scene 6 &mdash; the growth agent</td>
+            <td>Explains why a second agent is safe to add: it is not a bigger agent, it is a disjoint one.</td>
+          </tr>
+          <tr>
+            <td>04</td>
+            <td>Scene 6 &mdash; run and reverse</td>
+            <td>Use while clicking Approve then Run. Every amber arrow on screen is a click the judge just watched you make.</td>
+          </tr>
+          <tr>
+            <td>05</td>
+            <td>Scene 7 &mdash; where it&rsquo;s going</td>
+            <td>The AP2 / ACP answer. Positions the build as infrastructure rather than a one-off demo.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+</div>
+</body>
+</html>

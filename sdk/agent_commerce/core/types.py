@@ -1,341 +1,292 @@
-"""
-Core types for Agent Commerce SDK
+"""Shared enums and value objects used across the SDK.
 
-All types are Pydantic models for validation and serialization.
+These types are the contract every other module (shopify, razorpay, policy,
+commerce, mcp, agent) imports. Do not duplicate these definitions elsewhere.
 """
+from __future__ import annotations
 
-from dataclasses import dataclass, field
-from datetime import datetime
+from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
-from typing import Any, Optional
-from uuid import UUID
+
+# Matches the Numeric(12, 2) precision used for every money column in
+# db/models.py. Postgres always returns a NUMERIC(12,2) value already
+# quantized to 2 places (e.g. Decimal('1799.00')), but a Decimal constructed
+# fresh in Python during the same request (e.g. from a literal, or an
+# un-refreshed ORM attribute right after assignment) is NOT quantized until
+# it round-trips through the database. Decimal('1799') == Decimal('1799.00')
+# numerically, but str() of the two differs ("1799" vs "1799.00") -- so any
+# code that formats a money value for output, hashing, or comparison must
+# quantize first via money_str() below, or risk producing an inconsistent
+# rendering of the exact same amount depending on incidental ORM refresh
+# timing. commerce/fingerprint.py's fingerprint hash depends on this too.
+MONEY_QUANTUM = Decimal("0.01")
 
 
-class PolicyDecisionStatus(str, Enum):
-    """Policy evaluation result"""
+def money_str(value: Decimal | str) -> str:
+    """Canonical display/hash string for a monetary Decimal: always 2 places."""
+    return str(Decimal(value).quantize(MONEY_QUANTUM))
+
+
+class Currency(str, Enum):
+    INR = "INR"
+    USD = "USD"
+
+
+@dataclass(frozen=True, slots=True)
+class Money:
+    """Exact monetary amount. Always Decimal, never float."""
+
+    amount: Decimal
+    currency: Currency
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.amount, Decimal):
+            raise TypeError("Money.amount must be a Decimal, never a float")
+
+    def to_minor_units(self) -> int:
+        """Convert to the smallest currency unit (e.g. paise for INR) for Razorpay."""
+        return int((self.amount * Decimal(100)).to_integral_value())
+
+    def __add__(self, other: Money) -> Money:
+        if self.currency != other.currency:
+            raise ValueError(f"currency mismatch: {self.currency} vs {other.currency}")
+        return Money(self.amount + other.amount, self.currency)
+
+    def __str__(self) -> str:
+        return f"{self.amount} {self.currency.value}"
+
+
+class Scope(str, Enum):
+    """Delegated-authorization scopes grantable to an agent."""
+
+    CATALOG_READ = "catalog:read"
+    INVENTORY_READ = "inventory:read"
+    CART_WRITE = "cart:write"
+    CART_READ = "cart:read"
+    ORDERS_READ = "orders:read"
+    CHECKOUT_CREATE = "checkout:create"
+    PAYMENT_REQUEST = "payment:request"
+    PROFILE_READ = "profile:read"
+    ANALYTICS_READ = "analytics:read"
+    CAMPAIGN_WRITE = "campaign:write"
+    DATA_SEED_WRITE = "data:seed_write"
+    # Read your own pending approvals. Safe to grant broadly -- it only ever
+    # lists approvals belonging to the grant's own user_id.
+    APPROVAL_READ = "approval:read"
+    # Approve/reject your own pending purchase from an external MCP client
+    # (Claude, ChatGPT) instead of the dashboard.
+    #
+    # Deliberately NOT in any default scope set, and never issued to a shopper
+    # agent by the assign-customer flow. Granting it to the same agent that
+    # proposes purchases lets that agent approve its own request, which turns
+    # the approval threshold from a two-party gate into a speed bump. Issue it
+    # only for a grant a human is driving personally (their own Claude/ChatGPT
+    # client). Ownership and the stale-fingerprint check still apply either
+    # way, and commerce/checkout.py:decide_approval records source="mcp" so a
+    # self-approval stays distinguishable from a human dashboard decision in
+    # the audit ledger.
+    APPROVAL_DECIDE = "approval:decide"
+    # Customer-support agent (support/ package): ask grounded support questions
+    # and read tickets, vs. explicitly raise a ticket. Deliberately disjoint
+    # from the shopper scopes above -- a money-moving shopper grant can never
+    # reach support tools, and a support grant can never move money. A support
+    # agent may auto-create a ticket ONLY when it also holds SUPPORT_WRITE (see
+    # support/service.py:handle_support_message); support:read alone returns
+    # the escalated ticket draft without persisting anything.
+    SUPPORT_READ = "support:read"
+    SUPPORT_WRITE = "support:write"
+
+
+class RiskLevel(str, Enum):
+    READ = "READ"
+    LOW_WRITE = "LOW_WRITE"
+    HIGH_WRITE = "HIGH_WRITE"
+    MONEY = "MONEY"
+
+
+class PolicyDecision(str, Enum):
     ALLOW = "ALLOW"
     REQUIRES_APPROVAL = "REQUIRES_APPROVAL"
     DENY = "DENY"
 
 
 class ApprovalStatus(str, Enum):
-    """Approval request status"""
     PENDING = "PENDING"
     APPROVED = "APPROVED"
     REJECTED = "REJECTED"
+    INVALIDATED = "INVALIDATED"
+
+
+class CheckoutStatus(str, Enum):
+    CREATED = "CREATED"
+    AWAITING_APPROVAL = "AWAITING_APPROVAL"
+    APPROVED = "APPROVED"
+    PAYMENT_PENDING = "PAYMENT_PENDING"
+    PAYMENT_FAILED = "PAYMENT_FAILED"
+    PAID = "PAID"
     EXPIRED = "EXPIRED"
-
-
-class OrderStatus(str, Enum):
-    """Order lifecycle status"""
-    PENDING = "PENDING"
-    CONFIRMED = "CONFIRMED"
-    PROCESSING = "PROCESSING"
-    SHIPPED = "SHIPPED"
-    DELIVERED = "DELIVERED"
     CANCELLED = "CANCELLED"
-    REFUNDED = "REFUNDED"
+
+
+# Legal checkout state transitions. Enforced by commerce/checkout.py.
+CHECKOUT_TRANSITIONS: dict[CheckoutStatus, set[CheckoutStatus]] = {
+    CheckoutStatus.CREATED: {CheckoutStatus.AWAITING_APPROVAL, CheckoutStatus.APPROVED, CheckoutStatus.EXPIRED, CheckoutStatus.CANCELLED},
+    CheckoutStatus.AWAITING_APPROVAL: {CheckoutStatus.APPROVED, CheckoutStatus.EXPIRED, CheckoutStatus.CANCELLED, CheckoutStatus.AWAITING_APPROVAL},
+    CheckoutStatus.APPROVED: {CheckoutStatus.PAYMENT_PENDING, CheckoutStatus.EXPIRED, CheckoutStatus.CANCELLED, CheckoutStatus.AWAITING_APPROVAL},
+    CheckoutStatus.PAYMENT_PENDING: {CheckoutStatus.PAID, CheckoutStatus.PAYMENT_FAILED, CheckoutStatus.CANCELLED},
+    CheckoutStatus.PAYMENT_FAILED: {CheckoutStatus.AWAITING_APPROVAL, CheckoutStatus.PAYMENT_PENDING, CheckoutStatus.CANCELLED},
+    CheckoutStatus.PAID: set(),
+    CheckoutStatus.EXPIRED: set(),
+    CheckoutStatus.CANCELLED: set(),
+}
 
 
 class PaymentStatus(str, Enum):
-    """Payment status"""
+    CREATED = "CREATED"
     PENDING = "PENDING"
-    AUTHORIZED = "AUTHORIZED"
     CAPTURED = "CAPTURED"
     FAILED = "FAILED"
-    REFUNDED = "REFUNDED"
+    CANCELLED = "CANCELLED"
+    UNKNOWN = "UNKNOWN"
 
 
-class AuditEventType(str, Enum):
-    """Audit event types"""
-    USER_CREATED = "USER_CREATED"
-    AGENT_CREATED = "AGENT_CREATED"
-    MERCHANT_CREATED = "MERCHANT_CREATED"
-    POLICY_CREATED = "POLICY_CREATED"
-    POLICY_UPDATED = "POLICY_UPDATED"
-    CART_CREATED = "CART_CREATED"
-    CART_UPDATED = "CART_UPDATED"
-    CHECKOUT_CREATED = "CHECKOUT_CREATED"
-    CHECKOUT_REFRESHED = "CHECKOUT_REFRESHED"
-    APPROVAL_REQUESTED = "APPROVAL_REQUESTED"
-    APPROVAL_DECIDED = "APPROVAL_DECIDED"
-    PAYMENT_INITIATED = "PAYMENT_INITIATED"
-    PAYMENT_COMPLETED = "PAYMENT_COMPLETED"
+PAYMENT_TRANSITIONS: dict[PaymentStatus, set[PaymentStatus]] = {
+    PaymentStatus.CREATED: {PaymentStatus.PENDING, PaymentStatus.FAILED, PaymentStatus.CANCELLED, PaymentStatus.UNKNOWN},
+    PaymentStatus.PENDING: {PaymentStatus.CAPTURED, PaymentStatus.FAILED, PaymentStatus.CANCELLED, PaymentStatus.UNKNOWN},
+    PaymentStatus.CAPTURED: set(),
+    PaymentStatus.FAILED: {PaymentStatus.PENDING},  # retry
+    PaymentStatus.CANCELLED: set(),
+    PaymentStatus.UNKNOWN: {PaymentStatus.PENDING, PaymentStatus.CAPTURED, PaymentStatus.FAILED, PaymentStatus.CANCELLED},
+}
+
+
+class OrderStatus(str, Enum):
+    CREATED = "CREATED"
+    PAYMENT_PENDING = "PAYMENT_PENDING"
+    PAID = "PAID"
     PAYMENT_FAILED = "PAYMENT_FAILED"
-    ORDER_CREATED = "ORDER_CREATED"
-    ORDER_UPDATED = "ORDER_UPDATED"
-    WEBHOOK_RECEIVED = "WEBHOOK_RECEIVED"
-    TOOL_CALLED = "TOOL_CALLED"
-    POLICY_EVALUATED = "POLICY_EVALUATED"
+    CANCELLED = "CANCELLED"
 
 
-@dataclass
-class User:
-    """User account - either admin or customer"""
-    user_id: UUID
-    email: str
-    role: str  # "admin" or "customer"
-    created_at: datetime
-    updated_at: datetime
-    metadata: dict[str, Any] = field(default_factory=dict)
+ORDER_TRANSITIONS: dict[OrderStatus, set[OrderStatus]] = {
+    OrderStatus.CREATED: {OrderStatus.PAYMENT_PENDING, OrderStatus.CANCELLED},
+    OrderStatus.PAYMENT_PENDING: {OrderStatus.PAID, OrderStatus.PAYMENT_FAILED, OrderStatus.CANCELLED},
+    OrderStatus.PAYMENT_FAILED: {OrderStatus.PAYMENT_PENDING, OrderStatus.CANCELLED},
+    OrderStatus.PAID: set(),
+    OrderStatus.CANCELLED: set(),
+}
 
 
-@dataclass
-class Agent:
-    """AI agent with delegated authority"""
-    agent_id: UUID
-    name: str
-    kind: str  # "shopper" or "merchant_companion"
-    merchant_id: UUID
-    model: str
-    system_prompt: str
-    created_at: datetime
-    updated_at: datetime
-    metadata: dict[str, Any] = field(default_factory=dict)
+class AgentGrantStatus(str, Enum):
+    ACTIVE = "active"
+    REVOKED = "revoked"
+    EXPIRED = "expired"
 
 
-@dataclass
-class Merchant:
-    """Merchant account"""
-    merchant_id: UUID
-    user_id: UUID  # owning admin
-    name: str
-    currency: str
-    shopify_connected: bool
-    razorpay_connected: bool
-    created_at: datetime
-    updated_at: datetime
-    metadata: dict[str, Any] = field(default_factory=dict)
+class AgentKind(str, Enum):
+    """What an Agent is for. Purely a routing/UX label -- the actual
+    security boundary is always AgentGrant.scopes, never this field."""
+
+    SHOPPER = "shopper"
+    MERCHANT_COMPANION = "merchant_companion"
+    # Customer-support persona (support/ package): answers shoppers' support
+    # questions from grounded merchant knowledge and escalates the rest to a
+    # human ticket queue. Routing/UX label only, exactly like the other kinds
+    # -- the boundary is always the grant's support:* scopes.
+    SUPPORT = "support"
 
 
-@dataclass
-class Product:
-    """Product from Shopify catalog"""
-    product_id: str
-    title: str
-    description: str
-    vendor: str
-    product_type: str
-    tags: list[str]
-    variants: list["ProductVariant"]
-    images: list[str]
-    created_at: datetime
-    updated_at: datetime
+class CampaignType(str, Enum):
+    LOYALTY_DISCOUNT = "loyalty_discount"
+    WINBACK = "winback"
 
 
-@dataclass
-class ProductVariant:
-    """Product variant with price and inventory"""
-    variant_id: str
-    product_id: str
-    title: str
-    price: Decimal
-    compare_at_price: Optional[Decimal]
-    sku: str
-    inventory_quantity: int
-    available: bool
-    options: dict[str, str]
+class CampaignStatus(str, Enum):
+    DRAFT = "draft"
+    ADMIN_APPROVED = "admin_approved"
+    REJECTED = "rejected"
+    ACTIVE = "active"
+    FAILED = "failed"
+    REVERSED = "reversed"
 
 
-@dataclass
-class CartLine:
-    """Line item in a cart"""
-    line_id: str
-    variant_id: str
-    product_id: str
-    title: str
-    quantity: int
-    unit_price: Decimal
-    total_price: Decimal
-    metadata: dict[str, Any] = field(default_factory=dict)
+# Legal campaign state transitions. Enforced by commerce/growth.py.
+# DRAFT/REJECTED/FAILED are also the only statuses a campaign may be
+# hard-deleted from (commerce/growth.py:delete_campaign) -- ACTIVE must be
+# reversed first so a live Shopify discount code is never orphaned by
+# deleting its local record out from under it.
+CAMPAIGN_TRANSITIONS: dict[CampaignStatus, set[CampaignStatus]] = {
+    CampaignStatus.DRAFT: {CampaignStatus.ADMIN_APPROVED, CampaignStatus.REJECTED},
+    CampaignStatus.ADMIN_APPROVED: {CampaignStatus.ACTIVE, CampaignStatus.FAILED},
+    CampaignStatus.REJECTED: set(),
+    CampaignStatus.ACTIVE: {CampaignStatus.REVERSED},
+    CampaignStatus.FAILED: set(),
+    CampaignStatus.REVERSED: set(),
+}
+
+# Campaign rows may be hard-deleted only from these terminal-but-inert
+# statuses -- never ACTIVE (would orphan a live Shopify discount code).
+CAMPAIGN_DELETABLE_STATUSES: frozenset[CampaignStatus] = frozenset(
+    {CampaignStatus.DRAFT, CampaignStatus.REJECTED, CampaignStatus.FAILED}
+)
 
 
-@dataclass
-class Cart:
-    """Shopping cart"""
-    cart_id: str
-    user_id: UUID
-    merchant_id: UUID
-    lines: list[CartLine]
-    subtotal: Decimal
-    discount: Decimal
-    tax: Decimal
-    total: Decimal
-    currency: str
-    created_at: datetime
-    updated_at: datetime
-    metadata: dict[str, Any] = field(default_factory=dict)
+class SupportTicketStatus(str, Enum):
+    """Lifecycle of a customer-support ticket (support/service.py).
+
+    OPEN is where every escalated/created ticket starts; only a human admin
+    (dashboard/REST) may move a ticket -- an agent can raise tickets and read
+    its own, never resolve them, mirroring how decide_approval stays separate
+    from the agent that proposed the purchase."""
+
+    OPEN = "open"
+    IN_PROGRESS = "in_progress"
+    RESOLVED = "resolved"
+    CLOSED = "closed"
 
 
-@dataclass
-class Checkout:
-    """Checkout session"""
-    checkout_id: str
-    cart_id: str
-    user_id: UUID
-    merchant_id: UUID
-    subtotal: Decimal
-    discount: Decimal
-    tax: Decimal
-    total: Decimal
-    currency: str
-    fingerprint: str  # hash of commerce facts for approval binding
-    next_step: str  # "complete_checkout" or "request_purchase_approval"
-    razorpay_order_id: Optional[str]
-    shopify_draft_order_id: Optional[str]
-    created_at: datetime
-    updated_at: datetime
-    metadata: dict[str, Any] = field(default_factory=dict)
+# Legal support-ticket transitions. Enforced by support/service.py.
+SUPPORT_TICKET_TRANSITIONS: dict[SupportTicketStatus, set[SupportTicketStatus]] = {
+    SupportTicketStatus.OPEN: {SupportTicketStatus.IN_PROGRESS, SupportTicketStatus.RESOLVED, SupportTicketStatus.CLOSED},
+    SupportTicketStatus.IN_PROGRESS: {SupportTicketStatus.RESOLVED, SupportTicketStatus.CLOSED},
+    SupportTicketStatus.RESOLVED: {SupportTicketStatus.CLOSED},
+    SupportTicketStatus.CLOSED: set(),
+}
 
 
-@dataclass
-class Order:
-    """Completed order"""
-    order_id: str
-    checkout_id: str
-    user_id: UUID
-    merchant_id: UUID
-    status: OrderStatus
-    subtotal: Decimal
-    discount: Decimal
-    tax: Decimal
-    total: Decimal
-    currency: str
-    line_items: list[dict[str, Any]]
-    shipping_address: Optional[dict[str, Any]]
-    billing_address: Optional[dict[str, Any]]
-    payment_id: Optional[str]
-    shopify_order_id: Optional[str]
-    created_at: datetime
-    updated_at: datetime
-    metadata: dict[str, Any] = field(default_factory=dict)
+class UserRole(str, Enum):
+    """Who a dashboard account is.
+
+    ADMIN operates the store: connects Shopify/Razorpay, registers agents,
+    issues grants, edits policy. CUSTOMER is a shopper: they can only chat with
+    an agent an admin assigned to them, and approve their own purchases.
+
+    The role lives on the account and is never accepted from a request body or
+    a login form -- a self-selected role would be a bypassable security
+    boundary (prompt.md s16/s17).
+    """
+
+    ADMIN = "admin"
+    CUSTOMER = "customer"
 
 
-@dataclass
-class Payment:
-    """Payment record"""
-    payment_id: str
-    order_id: str
-    checkout_id: str
-    amount: Decimal
-    currency: str
-    status: PaymentStatus
-    razorpay_payment_id: Optional[str]
-    razorpay_signature: Optional[str]
-    captured_at: Optional[datetime]
-    failed_reason: Optional[str]
-    created_at: datetime
-    updated_at: datetime
-    metadata: dict[str, Any] = field(default_factory=dict)
+class MerchantStatus(str, Enum):
+    PENDING = "pending"
+    ACTIVE = "active"
+    DISABLED = "disabled"
 
 
-@dataclass
-class Approval:
-    """Purchase approval request"""
-    approval_id: str
-    checkout_id: str
-    user_id: UUID
-    merchant_id: UUID
-    amount: Decimal
-    currency: str
-    fingerprint: str
-    status: ApprovalStatus
-    decided_by: Optional[UUID]
-    decided_at: Optional[datetime]
-    reason: Optional[str]
-    created_at: datetime
-    updated_at: datetime
-    metadata: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass
-class PolicyRule:
-    """Single policy rule"""
-    rule_id: str
-    scope: str  # "all", "category", "vendor", "product"
-    scope_value: Optional[str]
-    max_transaction_amount: Optional[Decimal]
-    daily_limit: Optional[Decimal]
-    approval_threshold: Optional[Decimal]
-    requires_approval: bool
-    priority: int
-
-
-@dataclass
-class Policy:
-    """Spending policy"""
-    policy_id: str
-    merchant_id: UUID
-    user_id: Optional[UUID]  # None = default policy for all users
-    version: int
-    rules: list[PolicyRule]
-    is_active: bool
-    created_at: datetime
-    updated_at: datetime
-    metadata: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass
-class PolicyDecision:
-    """Result of policy evaluation"""
-    decision: PolicyDecisionStatus
-    rule_matched: Optional[PolicyRule]
-    reason: str
-    requires_approval: bool
-    approval_amount: Optional[Decimal]
-
-
-@dataclass
-class AuditEvent:
-    """Append-only audit log entry"""
-    event_id: str
-    event_type: AuditEventType
-    timestamp: datetime
-    actor_type: str  # "user", "agent", "system"
-    actor_id: Optional[UUID]
-    resource_type: str
-    resource_id: str
-    action: str
-    old_state: Optional[dict[str, Any]]
-    new_state: Optional[dict[str, Any]]
-    metadata: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass
-class DecisionRecord:
-    """Evidence-backed decision record for audit"""
-    record_id: str
-    decision_type: str  # "policy_evaluation", "approval_decision", "payment_authorization"
-    timestamp: datetime
-    actor_type: str
-    actor_id: Optional[UUID]
-    input_facts: dict[str, Any]
-    decision: str
-    evidence: list[str]  # references to supporting evidence
-    reasoning: str
-    metadata: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass
-class Session:
-    """Authenticated session"""
-    session_id: str
-    user_id: UUID
-    merchant_id: UUID
-    agent_id: Optional[UUID]
-    scopes: list[str]
-    created_at: datetime
-    expires_at: datetime
-    metadata: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass
+@dataclass(frozen=True, slots=True)
 class RequestContext:
-    """Request context with identity and authorization"""
-    user_id: UUID
-    merchant_id: UUID
-    agent_id: Optional[UUID]
+    """Resolved identity attached to every SDK/MCP call. Never constructed from
+    unauthenticated input -- always produced by identity/grants.py from a verified
+    session or API credential."""
+
+    user_id: str
+    agent_id: str
+    merchant_id: str
+    agent_grant_id: str
+    scopes: frozenset[Scope]
     session_id: str
-    scopes: list[str]
-    idempotency_key: Optional[str]
+    request_id: str

@@ -1,0 +1,163 @@
+@import "tailwindcss";
+
+:root {
+  --background: #ffffff;
+  --foreground: #171717;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #0a0a0a;
+    --foreground: #ededed;
+  }
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  /* Use the Geist family layout.tsx already loads (it was being discarded in
+     favour of Arial), and turn on the OpenType features that make numerals in
+     prices/limits line up in tables. */
+  font-family: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  font-feature-settings: "cv11", "ss01";
+  font-variation-settings: "opsz" 32;
+}
+
+/* Tabular figures wherever amounts are compared down a column. */
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes acs-rise {
+  from { opacity: 0; transform: translateY(4px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes acs-pulse-dot {
+  0%, 80%, 100% { opacity: 0.25; transform: scale(0.8); }
+  40%           { opacity: 1;    transform: scale(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .acs-rise { animation: none !important; }
+}
+
+@layer components {
+  .card {
+    @apply rounded-lg border border-zinc-200 bg-white p-6 shadow-sm dark:border-zinc-800 dark:bg-zinc-900;
+  }
+  .btn-primary {
+    @apply inline-flex items-center justify-center rounded-md px-4 py-2 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 bg-zinc-900 text-white hover:bg-zinc-700 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-300;
+  }
+  .btn-secondary {
+    @apply inline-flex items-center justify-center rounded-md px-4 py-2 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 border border-zinc-300 bg-white text-zinc-900 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:bg-zinc-800;
+  }
+  .btn-danger {
+    @apply inline-flex items-center justify-center rounded-md px-4 py-2 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 bg-red-600 text-white hover:bg-red-500;
+  }
+  .field-label {
+    @apply mb-1 block text-sm font-medium text-zinc-700 dark:text-zinc-300;
+  }
+  .field-input {
+    @apply w-full rounded-md border border-zinc-300 px-3 py-2 text-sm shadow-sm focus:border-zinc-500 focus:outline-none focus:ring-1 focus:ring-zinc-500 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100;
+  }
+  .field-hint {
+    @apply mt-1 text-xs text-zinc-500 dark:text-zinc-400;
+  }
+  .nav-link {
+    @apply block rounded-md px-3 py-2 text-sm font-medium text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100;
+  }
+  .nav-link-active {
+    @apply block rounded-md bg-zinc-900 px-3 py-2 text-sm font-medium text-white dark:bg-zinc-100 dark:text-zinc-900;
+  }
+  .table-base {
+    @apply w-full text-left text-sm;
+  }
+  .table-base th {
+    @apply border-b border-zinc-200 px-3 py-2 font-medium text-zinc-500 dark:border-zinc-800 dark:text-zinc-400;
+  }
+  .table-base td {
+    @apply border-b border-zinc-100 px-3 py-2 dark:border-zinc-900;
+  }
+
+  /* --- Chat surface ------------------------------------------------------ */
+
+  .acs-rise {
+    animation: acs-rise 0.22s ease-out both;
+  }
+
+  /* Assistant turn: a quiet sheet, distinct from .card's heavier padding. */
+  .chat-bubble-assistant {
+    @apply rounded-xl rounded-tl-sm border border-zinc-200 bg-white px-4 py-3 text-sm leading-relaxed text-zinc-800 shadow-sm dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200;
+  }
+  /* Nested panels inside a bubble inherit the bubble's surface instead of
+     stacking another card on top of it. */
+  .chat-bubble-assistant .card {
+    @apply border-0 bg-transparent p-0 shadow-none;
+  }
+
+  /* User turn: solid, high-contrast, mirrors .btn-primary's weight. */
+  .chat-bubble-user {
+    @apply rounded-xl rounded-br-sm bg-zinc-900 px-4 py-3 text-sm leading-relaxed text-white shadow-sm dark:bg-zinc-100 dark:text-zinc-900;
+  }
+
+  /* Tool-call row: reads as an audit line, not a chat message. */
+  .chat-tool {
+    @apply rounded-lg border border-zinc-200 bg-zinc-50/70 dark:border-zinc-800 dark:bg-zinc-900/50;
+  }
+  .chat-tool-header {
+    @apply flex w-full items-center gap-2.5 px-3 py-2 text-left text-xs transition-colors hover:bg-zinc-100/70 dark:hover:bg-zinc-800/50;
+  }
+  .chat-json {
+    @apply max-h-72 overflow-auto rounded-md border border-zinc-200 bg-white p-2.5 font-mono text-[11px] leading-relaxed text-zinc-700 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-300;
+  }
+
+  .chat-composer {
+    @apply flex items-end gap-2 rounded-xl border border-zinc-300 bg-white p-2 shadow-sm transition-shadow focus-within:border-zinc-400 focus-within:ring-4 focus-within:ring-zinc-900/5 dark:border-zinc-700 dark:bg-zinc-900 dark:focus-within:border-zinc-600 dark:focus-within:ring-zinc-100/10;
+  }
+  .chat-textarea {
+    @apply max-h-40 min-h-[2.5rem] w-full resize-none bg-transparent px-2 py-2 text-sm text-zinc-900 placeholder:text-zinc-400 focus:outline-none dark:text-zinc-100 dark:placeholder:text-zinc-500;
+  }
+
+  .chat-suggestion {
+    @apply flex w-full items-center justify-between gap-3 rounded-lg border border-zinc-200 bg-white px-3.5 py-2.5 text-left text-sm text-zinc-700 transition-all hover:border-zinc-300 hover:bg-zinc-50 hover:shadow-sm dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:border-zinc-700 dark:hover:bg-zinc-800/60;
+  }
+
+  .chat-meta {
+    @apply inline-flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-zinc-400 dark:text-zinc-500;
+  }
+
+  /* Horizontal product rail: scrolls sideways instead of reflowing into a grid,
+     so a long result set stays one row and never pushes the conversation down
+     the page. Snap points make it land cleanly on a card. */
+  .chat-rail {
+    @apply flex snap-x snap-mandatory gap-3 overflow-x-auto pb-1;
+    scrollbar-width: thin;
+    scrollbar-color: rgb(212 212 216) transparent;
+  }
+  .chat-rail::-webkit-scrollbar {
+    height: 6px;
+  }
+  .chat-rail::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  .chat-rail::-webkit-scrollbar-thumb {
+    @apply rounded-full bg-zinc-300 dark:bg-zinc-700;
+  }
+  .chat-rail > * {
+    @apply w-40 shrink-0 snap-start sm:w-44;
+  }
+
+  /* Divider between the message text and an embedded artifact, so they read as
+     one unit rather than two stacked cards. */
+  .chat-embed-divider {
+    @apply my-3 border-t border-zinc-200/80 dark:border-zinc-800;
+  }
+}

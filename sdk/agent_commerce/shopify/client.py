@@ -1,567 +1,706 @@
-"""
-Shopify Admin API GraphQL client
+"""Real Shopify Admin API client (GraphQL), implementing core.ports.ShopifyPort.
 
-Uses the GraphQL Admin API exclusively - never storefront HTML scraping.
-Checkout is built on Shopify Draft Orders since payment capture happens
-through Razorpay rather than Shopify's native checkout.
-"""
+Activates automatically the moment SHOPIFY_SHOP_DOMAIN/SHOPIFY_ACCESS_TOKEN are
+set (see shopify/factory.py) -- callers (commerce/*, mcp/*) never construct
+this directly and never know whether they're talking to this or
+shopify/demo_data.py's DemoShopifyClient; both satisfy the identical Protocol.
 
-import hashlib
-import os
+Scope: products/variants/inventory reads, Draft Order create/refresh/complete
+(our checkout vehicle -- see docs/ARCHITECTURE.md "Shopify integration
+boundary" for why Draft Orders and not Storefront Cart/Checkout), order
+reads, webhook signature verification. Deliberately excludes cart mirroring,
+fulfillment, refunds -- those stay out of scope per prompt.md s51/s58.
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import random
+import uuid
 from decimal import Decimal
-from typing import Any, Optional
-from uuid import UUID
 
-import httpx
+from agent_commerce.config import ShopifyConfig
+from agent_commerce.core.errors import ShopifyAPIError
 
-from ..core.errors import ConfigurationError, ShopifyError
-from ..core.protocols import ShopifyPort
-from .tokens import TokenManager
+from agent_commerce.core.ports import (
+    ShopifyCustomerDTO,
+    ShopifyDiscountDTO,
+    ShopifyDraftOrderDTO,
+    ShopifyOrderDTO,
+    ShopifyProductDTO,
+)
+from agent_commerce.security.signatures import verify_hmac_sha256_base64
+from agent_commerce.shopify.adapters import (
+    customer_from_graphql,
+    discount_from_graphql,
+    draft_order_from_graphql,
+    order_from_graphql,
+    product_from_graphql,
+)
+from agent_commerce.shopify.graphql import ShopifyGraphQLClient, raise_for_user_errors
+
+_SHOP_CURRENCY_QUERY = """
+query ShopCurrency {
+  shop {
+    currencyCode
+  }
+}
+"""
+
+_PRODUCT_FIELDS = """
+    id
+    title
+    description
+    vendor
+    productType
+    tags
+    status
+    onlineStoreUrl
+    featuredImage {
+      url
+      altText
+    }
+    variants(first: 100) {
+      nodes {
+        id
+        title
+        sku
+        price
+        availableForSale
+        inventoryQuantity
+        inventoryItem { tracked }
+      }
+    }
+"""
+
+_SEARCH_PRODUCTS_QUERY = f"""
+query SearchProducts($query: String, $first: Int!) {{
+  products(first: $first, query: $query) {{
+    nodes {{
+      {_PRODUCT_FIELDS}
+    }}
+  }}
+}}
+"""
+
+_GET_PRODUCT_QUERY = f"""
+query GetProduct($id: ID!) {{
+  product(id: $id) {{
+    {_PRODUCT_FIELDS}
+  }}
+}}
+"""
+
+_GET_INVENTORY_QUERY = """
+query GetVariantInventory($id: ID!) {
+  productVariant(id: $id) {
+    inventoryQuantity
+    inventoryItem { tracked }
+  }
+}
+"""
+
+_DRAFT_ORDER_FIELDS = """
+    id
+    status
+    invoiceUrl
+    presentmentCurrencyCode
+    subtotalPrice
+    totalTax
+    totalShippingPrice
+    totalPrice
+    lineItems(first: 100) {
+      nodes {
+        quantity
+        variant {
+          id
+        }
+        originalUnitPriceSet {
+          shopMoney {
+            amount
+          }
+        }
+      }
+    }
+"""
+
+_CREATE_DRAFT_ORDER_MUTATION = f"""
+mutation CreateDraftOrder($input: DraftOrderInput!) {{
+  draftOrderCreate(input: $input) {{
+    draftOrder {{
+      {_DRAFT_ORDER_FIELDS}
+    }}
+    userErrors {{
+      field
+      message
+    }}
+  }}
+}}
+"""
+
+_GET_DRAFT_ORDER_QUERY = f"""
+query GetDraftOrder($id: ID!) {{
+  draftOrder(id: $id) {{
+    {_DRAFT_ORDER_FIELDS}
+  }}
+}}
+"""
+
+_COMPLETE_DRAFT_ORDER_MUTATION = """
+mutation CompleteDraftOrder($id: ID!) {
+  draftOrderComplete(id: $id) {
+    draftOrder {
+      id
+      order {
+        id
+        name
+        displayFinancialStatus
+        displayFulfillmentStatus
+        totalPriceSet {
+          shopMoney {
+            amount
+            currencyCode
+          }
+        }
+        lineItems(first: 100) {
+          nodes {
+            quantity
+            originalUnitPriceSet {
+              shopMoney {
+                amount
+              }
+            }
+          }
+        }
+      }
+    }
+    userErrors {
+      field
+      message
+    }
+  }
+}
+"""
+
+_CREATE_CUSTOMER_MUTATION = """
+mutation CreateCustomer($input: CustomerInput!) {
+  customerCreate(input: $input) {
+    customer {
+      id
+      email
+    }
+    userErrors {
+      field
+      message
+    }
+  }
+}
+"""
+
+# orderCreate is Shopify's mutation for importing an order that already
+# happened elsewhere (e.g. a POS/legacy-system migration) -- it does not
+# charge anyone or go through Shopify Payments, so it is the correct
+# mechanism for seeding *labeled* synthetic history, unlike faking a Draft
+# Order completion (which would look like a real checkout occurred). Every
+# order this creates is tagged (see seed_synthetic_orders) so it stays
+# identifiable and removable.
+_CREATE_ORDER_MUTATION = """
+mutation CreateOrder($order: OrderCreateOrderInput!) {
+  orderCreate(order: $order) {
+    order {
+      id
+      name
+      createdAt
+      tags
+      displayFinancialStatus
+      displayFulfillmentStatus
+      totalPriceSet {
+        shopMoney {
+          amount
+          currencyCode
+        }
+      }
+    }
+    userErrors {
+      field
+      message
+    }
+  }
+}
+"""
+
+_ORDER_FIELDS = """
+    id
+    name
+    createdAt
+    tags
+    displayFinancialStatus
+    displayFulfillmentStatus
+    customer {
+      id
+    }
+    totalPriceSet {
+      shopMoney {
+        amount
+        currencyCode
+      }
+    }
+    lineItems(first: 100) {
+      nodes {
+        quantity
+        originalUnitPriceSet {
+          shopMoney {
+            amount
+          }
+        }
+      }
+    }
+"""
+
+_GET_ORDER_QUERY = f"""
+query GetOrder($id: ID!) {{
+  order(id: $id) {{
+    {_ORDER_FIELDS}
+  }}
+}}
+"""
+
+_LIST_ORDERS_QUERY = f"""
+query ListOrders($first: Int!, $query: String) {{
+  orders(first: $first, query: $query, sortKey: CREATED_AT, reverse: true) {{
+    nodes {{
+      {_ORDER_FIELDS}
+    }}
+  }}
+}}
+"""
+
+_CUSTOMER_FIELDS = """
+    id
+    email
+    displayName
+    numberOfOrders
+    tags
+    amountSpent {
+      amount
+      currencyCode
+    }
+"""
+
+_LIST_CUSTOMERS_QUERY = f"""
+query ListCustomers($first: Int!) {{
+  customers(first: $first) {{
+    nodes {{
+      {_CUSTOMER_FIELDS}
+    }}
+  }}
+}}
+"""
+
+# `id` belongs to the DiscountCodeNode wrapper, NOT the DiscountCodeBasic
+# fragment inside it (Shopify Admin API error confirmed: "Field 'id' doesn't
+# exist on type 'DiscountCodeBasic'") -- DiscountCodeBasic itself only has
+# title/status/codes. adapters.py:discount_from_graphql expects the node id
+# threaded in as a sibling key alongside the fragment fields.
+_DISCOUNT_FIELDS = """
+    ... on DiscountCodeBasic {
+      title
+      status
+      codes(first: 1) {
+        nodes {
+          code
+        }
+      }
+    }
+"""
+
+_CREATE_DISCOUNT_CODE_MUTATION = f"""
+mutation CreateDiscountCode($basicCodeDiscount: DiscountCodeBasicInput!) {{
+  discountCodeBasicCreate(basicCodeDiscount: $basicCodeDiscount) {{
+    codeDiscountNode {{
+      id
+      codeDiscount {{
+        {_DISCOUNT_FIELDS}
+      }}
+    }}
+    userErrors {{
+      field
+      message
+    }}
+  }}
+}}
+"""
+
+_DEACTIVATE_DISCOUNT_CODE_MUTATION = f"""
+mutation DeactivateDiscountCode($id: ID!) {{
+  discountCodeDeactivate(id: $id) {{
+    codeDiscountNode {{
+      id
+      codeDiscount {{
+        {_DISCOUNT_FIELDS}
+      }}
+    }}
+    userErrors {{
+      field
+      message
+    }}
+  }}
+}}
+"""
+
+_DELETE_ORDER_MUTATION = """
+mutation DeleteOrder($orderId: ID!) {
+  orderDelete(orderId: $orderId) {
+    deletedId
+    userErrors {
+      field
+      message
+    }
+  }
+}
+"""
+
+_DELETE_CUSTOMER_MUTATION = """
+mutation DeleteCustomer($input: CustomerDeleteInput!) {
+  customerDelete(input: $input) {
+    deletedCustomerId
+    userErrors {
+      field
+      message
+    }
+  }
+}
+"""
+
+_LIST_ORDERS_BY_TAG_QUERY = f"""
+query ListOrdersByTag($first: Int!, $query: String) {{
+  orders(first: $first, query: $query) {{
+    nodes {{
+      id
+    }}
+  }}
+}}
+"""
+
+_LIST_CUSTOMERS_BY_TAG_QUERY = """
+query ListCustomersByTag($first: Int!, $query: String) {
+  customers(first: $first, query: $query) {
+    nodes {
+      id
+    }
+  }
+}
+"""
+
+_SYNTHETIC_ORDER_TAG_SUFFIX = "-order"
+_SYNTHETIC_CUSTOMER_TAG_SUFFIX = "-customer"
 
 
 class ShopifyClient:
-    """
-    Real Shopify Admin API GraphQL client
-    
-    Requires:
-    - SHOPIFY_SHOP_DOMAIN (e.g., your-store.myshopify.com)
-    - SHOPIFY_CLIENT_ID
-    - SHOPIFY_CLIENT_SECRET
-    - Optional: SHOPIFY_ACCESS_TOKEN (pinned token, takes precedence)
-    """
-    
-    GRAPHQL_ENDPOINT = "/admin/api/2024-01/graphql.json"
-    
-    def __init__(self, shop_domain: str | None = None, client_id: str | None = None, 
-                 client_secret: str | None = None, pinned_token: str | None = None):
-        self.shop_domain = shop_domain or os.getenv("SHOPIFY_SHOP_DOMAIN")
-        self.client_id = client_id or os.getenv("SHOPIFY_CLIENT_ID")
-        self.client_secret = client_secret or os.getenv("SHOPIFY_CLIENT_SECRET")
-        self.pinned_token = pinned_token or os.getenv("SHOPIFY_ACCESS_TOKEN")
-        
-        self._token_manager: Optional[TokenManager] = None
-        
-        if self.shop_domain and (self.client_id and self.client_secret):
-            self._token_manager = TokenManager(
-                shop_domain=self.shop_domain,
-                client_id=self.client_id,
-                client_secret=self.client_secret,
-                pinned_token=self.pinned_token,
-            )
-    
-    @property
-    def is_configured(self) -> bool:
-        """Check if Shopify credentials are configured"""
-        return self._token_manager is not None
-    
-    async def _get_graphql_client(self) -> httpx.AsyncClient:
-        """Get authenticated HTTP client for GraphQL requests"""
-        if not self._token_manager:
-            raise ConfigurationError(
-                "Shopify not configured. Set SHOPIFY_SHOP_DOMAIN, SHOPIFY_CLIENT_ID, "
-                "and SHOPIFY_CLIENT_SECRET in environment.",
-                missing_var="SHOPIFY_*",
-            )
-        
-        token = await self._token_manager.get_token()
-        base_url = f"https://{self.shop_domain}"
-        
-        return httpx.AsyncClient(
-            base_url=base_url,
-            headers={
-                "X-Shopify-Access-Token": token,
-                "Content-Type": "application/json",
-            },
-            timeout=30.0,
-        )
-    
-    async def _execute_graphql(
-        self,
-        query: str,
-        variables: dict[str, Any] | None = None,
-        operation_name: str | None = None,
-    ) -> dict:
-        """Execute GraphQL query with automatic 401 retry"""
-        client = await self._get_graphql_client()
-        
-        payload: dict[str, Any] = {"query": query}
-        if variables:
-            payload["variables"] = variables
-        if operation_name:
-            payload["operationName"] = operation_name
-        
-        try:
-            response = await client.post(self.GRAPHQL_ENDPOINT, json=payload)
-            
-            # Auto-retry on 401 (token expired)
-            if response.status_code == 401 and not self.pinned_token:
-                await self._token_manager.invalidate()
-                client = await self._get_graphql_client()
-                response = await client.post(self.GRAPHQL_ENDPOINT, json=payload)
-            
-            response.raise_for_status()
-            data = response.json()
-            
-            if "errors" in data:
-                raise ShopifyError(
-                    f"GraphQL errors: {data['errors']}",
-                    graphql_errors=data["errors"],
-                )
-            
-            return data.get("data", {})
-        except httpx.HTTPStatusError as e:
-            raise ShopifyError(
-                f"Shopify API error: {e}",
-                status_code=e.response.status_code,
-            )
-        finally:
-            await client.aclose()
-    
-    async def search_products(
-        self,
-        merchant_id: UUID,
-        query: str | None = None,
-        max_price: Decimal | None = None,
-        limit: int = 20,
-    ) -> list[dict]:
-        """Search products in catalog"""
-        filter_parts = []
-        if query:
-            filter_parts.append(f'"{query}"')
-        if max_price:
-            filter_parts.append(f'variants.price:<={max_price}')
-        
-        filters = " ".join(filter_parts) if filter_parts else "*"
-        
-        graphql_query = """
-        query SearchProducts($query: String!, $first: Int!) {
-            products(first: $first, query: $query) {
-                edges {
-                    node {
-                        id
-                        title
-                        description
-                        vendor
-                        productType
-                        tags
-                        createdAt
-                        updatedAt
-                        images(first: 5) {
-                            edges {
-                                node {
-                                    url
-                                }
-                            }
-                        }
-                        variants(first: 10) {
-                            edges {
-                                node {
-                                    id
-                                    title
-                                    price
-                                    compareAtPrice
-                                    sku
-                                    inventoryQuantity: quantityAvailable
-                                    availableForSale
-                                    selectedOptions {
-                                        name
-                                        value
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    """Implements ShopifyPort against the real Shopify Admin API."""
+
+    def __init__(self, config: ShopifyConfig) -> None:
+        self._config = config
+        self._graphql = ShopifyGraphQLClient(config)
+        # Cached after the first lookup: a store's currency does not change
+        # during a process's lifetime, and every product/variant mapping needs
+        # it (ProductVariant.price carries no currency of its own).
+        self._shop_currency: str | None = None
+
+    async def _currency(self) -> str:
+        """The store's real currency code, read once from Shopify.
+
+        This exists because `ProductVariant.price` is Shopify's legacy `Money`
+        scalar -- a bare decimal string with no currency attached. Assuming a
+        currency here would be a money bug: a USD store's $699.95 snowboard
+        would be recorded as 699.95 INR and then compared against
+        INR-denominated policy limits (prompt.md s54).
         """
-        
-        result = await self._execute_graphql(
-            graphql_query,
-            variables={"query": filters, "first": limit},
+        if self._shop_currency is None:
+            data = await self._graphql.execute(_SHOP_CURRENCY_QUERY)
+            code = (data.get("shop") or {}).get("currencyCode")
+            if not code:
+                raise ShopifyAPIError("Shopify did not return the shop's currencyCode")
+            self._shop_currency = code
+        return self._shop_currency
+
+    async def search_products(
+        self, *, query: str | None = None, category: str | None = None, limit: int = 20
+    ) -> list[ShopifyProductDTO]:
+        search_terms = []
+        if query:
+            search_terms.append(f"title:*{query}* OR tag:*{query}*")
+        if category:
+            search_terms.append(f"product_type:{category}")
+        shopify_query = " AND ".join(f"({t})" for t in search_terms) if search_terms else None
+
+        currency = await self._currency()
+        data = await self._graphql.execute(_SEARCH_PRODUCTS_QUERY, {"query": shopify_query, "first": limit})
+        nodes = (data.get("products") or {}).get("nodes") or []
+        return [product_from_graphql(n, currency=currency) for n in nodes]
+
+    async def get_product(self, product_id: str) -> ShopifyProductDTO | None:
+        currency = await self._currency()
+        data = await self._graphql.execute(_GET_PRODUCT_QUERY, {"id": product_id})
+        node = data.get("product")
+        if node is None:
+            return None
+        return product_from_graphql(node, currency=currency)
+
+    async def get_inventory(self, variant_id: str) -> int | None:
+        data = await self._graphql.execute(_GET_INVENTORY_QUERY, {"id": variant_id})
+        node = data.get("productVariant")
+        if node is None:
+            return None
+        quantity = node.get("inventoryQuantity")
+        return quantity if isinstance(quantity, int) else 0
+
+    async def create_draft_order(self, *, lines: list[tuple[str, int]], currency: str) -> ShopifyDraftOrderDTO:
+        line_items = [{"variantId": variant_id, "quantity": qty} for variant_id, qty in lines]
+        data = await self._graphql.execute(_CREATE_DRAFT_ORDER_MUTATION, {"input": {"lineItems": line_items}})
+        raise_for_user_errors(data, mutation_name="draftOrderCreate")
+        node = data["draftOrderCreate"]["draftOrder"]
+        return draft_order_from_graphql(node)
+
+    async def get_draft_order(self, draft_order_id: str) -> ShopifyDraftOrderDTO | None:
+        data = await self._graphql.execute(_GET_DRAFT_ORDER_QUERY, {"id": draft_order_id})
+        node = data.get("draftOrder")
+        if node is None:
+            return None
+        return draft_order_from_graphql(node)
+
+    async def complete_draft_order(self, draft_order_id: str) -> ShopifyOrderDTO:
+        data = await self._graphql.execute(_COMPLETE_DRAFT_ORDER_MUTATION, {"id": draft_order_id})
+        raise_for_user_errors(data, mutation_name="draftOrderComplete")
+        order_node = data["draftOrderComplete"]["draftOrder"]["order"]
+        return order_from_graphql(order_node)
+
+    async def get_order(self, order_id: str) -> ShopifyOrderDTO | None:
+        data = await self._graphql.execute(_GET_ORDER_QUERY, {"id": order_id})
+        node = data.get("order")
+        if node is None:
+            return None
+        return order_from_graphql(node)
+
+    async def create_customer(self, *, email: str, display_name: str | None = None) -> str | None:
+        """Requires the `write_customers` scope AND protected-customer-data
+        approval; without either, `graphql.py` raises ShopifyProtectedDataError
+        with the remedy spelled out."""
+        customer_input: dict[str, object] = {"email": email}
+        if display_name:
+            # Shopify takes first/last separately; split on the first space so a
+            # single-word name still lands in firstName rather than being dropped.
+            first, _, last = display_name.strip().partition(" ")
+            customer_input["firstName"] = first
+            if last:
+                customer_input["lastName"] = last
+
+        data = await self._graphql.execute(_CREATE_CUSTOMER_MUTATION, {"input": customer_input})
+        raise_for_user_errors(data, mutation_name="customerCreate")
+        customer = (data.get("customerCreate") or {}).get("customer") or {}
+        return customer.get("id")
+
+    def verify_webhook(self, body: bytes, hmac_header: str) -> bool:
+        if not self._config.webhook_secret:
+            return False
+        return verify_hmac_sha256_base64(self._config.webhook_secret, body, hmac_header)
+
+    async def list_orders(self, *, since: str | None = None, limit: int = 100) -> list[ShopifyOrderDTO]:
+        shopify_query = f"created_at:>={since}" if since else None
+        data = await self._graphql.execute(_LIST_ORDERS_QUERY, {"first": limit, "query": shopify_query})
+        nodes = (data.get("orders") or {}).get("nodes") or []
+        return [order_from_graphql(n) for n in nodes]
+
+    async def list_customers(self, *, limit: int = 100) -> list[ShopifyCustomerDTO]:
+        # Shopify's `customers` field has no TOTAL_SPENT sort key (only
+        # NAME/LOCATION/RELEVANCE/UPDATED_AT/ID), so highest-spender-first
+        # ordering is done here rather than server-side, to match
+        # demo_data.py:DemoShopifyClient.list_customers's ordering.
+        data = await self._graphql.execute(_LIST_CUSTOMERS_QUERY, {"first": limit})
+        nodes = (data.get("customers") or {}).get("nodes") or []
+        customers = [customer_from_graphql(n) for n in nodes]
+        return sorted(customers, key=lambda c: c.total_spent, reverse=True)
+
+    async def create_discount_code(
+        self,
+        *,
+        title: str,
+        code: str,
+        percentage: Decimal,
+        customer_ids: list[str] | None = None,
+    ) -> ShopifyDiscountDTO:
+        customer_selection: dict[str, object]
+        if customer_ids:
+            customer_selection = {"customers": {"add": customer_ids}}
+        else:
+            customer_selection = {"all": True}
+        basic_input = {
+            "title": title,
+            "code": code,
+            "customerSelection": customer_selection,
+            "customerGets": {
+                "value": {"percentage": float(percentage) / 100},
+                "items": {"all": True},
+            },
+            # startsAt is required and must be a real timestamp -- passing None
+            # explicitly made Shopify reject the mutation with "Starts at
+            # can't be blank" rather than defaulting it. "Now" is the correct
+            # semantic: launching a campaign means the code works immediately.
+            "startsAt": _dt.datetime.now(_dt.UTC).isoformat(),
+        }
+        data = await self._graphql.execute(
+            _CREATE_DISCOUNT_CODE_MUTATION, {"basicCodeDiscount": basic_input}
         )
-        
-        products = []
-        for edge in result.get("products", {}).get("edges", []):
-            node = edge["node"]
-            products.append({
-                "product_id": node["id"].replace("gid://shopify/Product/", ""),
-                "title": node["title"],
-                "description": node["description"] or "",
-                "vendor": node["vendor"] or "",
-                "product_type": node["productType"] or "",
-                "tags": node["tags"].split(", ") if node["tags"] else [],
-                "images": [
-                    img["node"]["url"]
-                    for img in node.get("images", {}).get("edges", [])
-                ],
-                "variants": [
+        raise_for_user_errors(data, mutation_name="discountCodeBasicCreate")
+        code_discount_node = data["discountCodeBasicCreate"]["codeDiscountNode"] or {}
+        node = {**(code_discount_node.get("codeDiscount") or {}), "id": code_discount_node.get("id")}
+        return discount_from_graphql(node)
+
+    async def seed_synthetic_orders(
+        self, *, count: int, tag: str = "acs-synthetic"
+    ) -> list[ShopifyOrderDTO]:
+        """Creates `count` orders via `orderCreate` -- Shopify's mutation for
+        importing an order that already happened elsewhere, so this never
+        charges anyone or touches Shopify Payments. Every created order is
+        tagged `tag` and dated in the recent past against a random product
+        from the real catalog and a synthetic customer, so growth analytics
+        (commerce/growth.py) has realistic history to compute against on a
+        freshly-connected store.
+
+        Callers must treat this data as labeled, not real: every order is
+        identifiable and removable by its tag, and this must only run behind
+        Scope.DATA_SEED_WRITE with the caller's explicit request (never
+        silently) -- see commerce/growth.py:seed_synthetic_data.
+        """
+        currency = await self._currency()
+        products = await self.search_products(limit=50)
+        if not products:
+            raise ShopifyAPIError(
+                "cannot seed synthetic orders: the connected store has no products to attach them to"
+            )
+        customers = await self.seed_synthetic_customers(count=max(3, count // 3), tag=tag)
+
+        created: list[ShopifyOrderDTO] = []
+        for i in range(count):
+            product = random.choice(products)
+            variant = random.choice(product.variants) if product.variants else None
+            quantity = random.randint(1, 3)
+            unit_price = variant.price if variant else Decimal("500")
+            customer = random.choice(customers) if customers else None
+            days_ago = random.randint(0, 89)
+            created_at = (
+                _dt.datetime.now(_dt.UTC) - _dt.timedelta(days=days_ago)
+            ).isoformat()
+
+            order_input: dict[str, object] = {
+                "lineItems": [
                     {
-                        "variant_id": v["node"]["id"].replace("gid://shopify/ProductVariant/", ""),
-                        "product_id": node["id"].replace("gid://shopify/Product/", ""),
-                        "title": v["node"]["title"],
-                        "price": Decimal(str(v["node"]["price"])),
-                        "compare_at_price": (
-                            Decimal(str(v["node"]["compareAtPrice"]))
-                            if v["node"]["compareAtPrice"] else None
-                        ),
-                        "sku": v["node"]["sku"] or "",
-                        "inventory_quantity": v["node"]["inventoryQuantity"] or 0,
-                        "available": v["node"]["availableForSale"],
-                        "options": {
-                            opt["name"]: opt["value"]
-                            for opt in v["node"].get("selectedOptions", [])
+                        "title": product.title,
+                        "quantity": quantity,
+                        "priceSet": {
+                            "shopMoney": {"amount": str(unit_price), "currencyCode": currency}
                         },
                     }
-                    for v in node.get("variants", {}).get("edges", [])
                 ],
-                "created_at": node["createdAt"],
-                "updated_at": node["updatedAt"],
-            })
-        
-        return products
-    
-    async def get_product(self, merchant_id: UUID, product_id: str) -> dict:
-        """Get product by ID"""
-        products = await self.search_products(merchant_id, query=f"id:{product_id}", limit=1)
-        if not products:
-            from ..core.errors import NotFoundError
-            raise NotFoundError("Product", product_id)
-        return products[0]
-    
-    async def get_inventory(
-        self,
-        merchant_id: UUID,
-        variant_ids: list[str],
-    ) -> dict[str, int]:
-        """Get inventory levels for variants"""
-        # Build query for specific variant IDs
-        ids_query = " OR ".join(f"id:{vid}" for vid in variant_ids)
-        
-        graphql_query = """
-        query GetInventory($query: String!) {
-            productVariants(first: 50, query: $query) {
-                edges {
-                    node {
-                        id
-                        quantityAvailable
-                    }
-                }
+                "tags": [tag],
+                # OrderCreateOrderInput uses processedAt, not createdAt, for
+                # the historical timestamp of an imported order.
+                "processedAt": created_at,
+                "financialStatus": "PAID",
+                "fulfillmentStatus": "FULFILLED",
             }
-        }
-        """
-        
-        result = await self._execute_graphql(
-            graphql_query,
-            variables={"query": ids_query},
-        )
-        
-        inventory = {}
-        for edge in result.get("productVariants", {}).get("edges", []):
-            node = edge["node"]
-            variant_id = node["id"].replace("gid://shopify/ProductVariant/", "")
-            inventory[variant_id] = node["quantityAvailable"] or 0
-        
-        return inventory
-    
-    async def create_draft_order(
-        self,
-        merchant_id: UUID,
-        user_id: UUID,
-        line_items: list[dict],
-        currency: str,
-    ) -> dict:
-        """Create a draft order for checkout"""
-        graphql_query = """
-        mutation DraftOrderCreate($input: DraftOrderInput!) {
-            draftOrderCreate(input: $input) {
-                draftOrder {
-                    id
-                    name
-                    lineItems(first: 50) {
-                        edges {
-                            node {
-                                id
-                                title
-                                quantity
-                                originalUnitPrice
-                                totalDiscount
-                            }
-                        }
-                    }
-                    subtotalPrice
-                    totalPrice
-                    totalTax
-                    currencyCode
-                }
-                userErrors {
-                    field
-                    message
-                }
-            }
-        }
-        """
-        
-        input_items = [
-            {
-                "variantId": f"gid://shopify/ProductVariant/{item['variant_id']}",
-                "quantity": item["quantity"],
-            }
-            for item in line_items
-        ]
-        
-        result = await self._execute_graphql(
-            graphql_query,
-            variables={
-                "input": {
-                    "lineItems": input_items,
-                    "currencyCode": currency,
-                    "note": f"Agent Commerce checkout for user {user_id}",
-                }
-            },
-        )
-        
-        draft_order = result.get("draftOrderCreate", {}).get("draftOrder")
-        if not draft_order:
-            errors = result.get("draftOrderCreate", {}).get("userErrors", [])
-            raise ShopifyError(f"Failed to create draft order: {errors}")
-        
-        return {
-            "draft_order_id": draft_order["id"].replace("gid://shopify/DraftOrder/", ""),
-            "name": draft_order["name"],
-            "subtotal": Decimal(str(draft_order["subtotalPrice"])),
-            "total": Decimal(str(draft_order["totalPrice"])),
-            "tax": Decimal(str(draft_order["totalTax"])),
-            "currency": draft_order["currencyCode"],
-            "line_items": [
-                {
-                    "id": item["node"]["id"],
-                    "title": item["node"]["title"],
-                    "quantity": item["node"]["quantity"],
-                    "unit_price": Decimal(str(item["node"]["originalUnitPrice"])),
-                    "discount": Decimal(str(item["node"]["totalDiscount"])),
-                }
-                for item in draft_order.get("lineItems", {}).get("edges", [])
-            ],
-        }
-    
-    async def complete_draft_order(
-        self,
-        merchant_id: UUID,
-        draft_order_id: str,
-    ) -> dict:
-        """Complete a draft order to create a real order"""
-        graphql_query = """
-        mutation DraftOrderComplete($id: ID!) {
-            draftOrderComplete(id: $id) {
-                draftOrder {
-                    id
-                    status
-                    order {
-                        id
-                        name
-                        totalPrice
-                        currencyCode
-                    }
-                }
-                userErrors {
-                    field
-                    message
-                }
-            }
-        }
-        """
-        
-        result = await self._execute_graphql(
-            graphql_query,
-            variables={"id": f"gid://shopify/DraftOrder/{draft_order_id}"},
-        )
-        
-        draft_order = result.get("draftOrderComplete", {}).get("draftOrder")
-        if not draft_order:
-            errors = result.get("draftOrderComplete", {}).get("userErrors", [])
-            raise ShopifyError(f"Failed to complete draft order: {errors}")
-        
-        order = draft_order.get("order")
-        return {
-            "order_id": order["id"].replace("gid://shopify/Order/", "") if order else None,
-            "status": draft_order["status"],
-            "total": Decimal(str(order["totalPrice"])) if order else None,
-            "currency": order["currencyCode"] if order else None,
-        }
-    
-    async def get_order(self, merchant_id: UUID, order_id: str) -> dict:
-        """Get order by ID"""
-        graphql_query = """
-        query GetOrder($id: ID!) {
-            order(id: $id) {
-                id
-                name
-                status
-                totalPrice
-                currencyCode
-                createdAt
-                updatedAt
-                lineItems(first: 50) {
-                    edges {
-                        node {
-                            title
-                            quantity
-                            originalUnitPrice
-                            totalDiscount
-                        }
-                    }
-                }
-                shippingAddress {
-                    firstName
-                    lastName
-                    address1
-                    city
-                    province
-                    zip
-                    country
-                }
-            }
-        }
-        """
-        
-        result = await self._execute_graphql(
-            graphql_query,
-            variables={"id": f"gid://shopify/Order/{order_id}"},
-        )
-        
-        order = result.get("order")
-        if not order:
-            from ..core.errors import NotFoundError
-            raise NotFoundError("Order", order_id)
-        
-        return {
-            "order_id": order["id"].replace("gid://shopify/Order/", ""),
-            "name": order["name"],
-            "status": order["status"],
-            "total": Decimal(str(order["totalPrice"])),
-            "currency": order["currencyCode"],
-            "created_at": order["createdAt"],
-            "updated_at": order["updatedAt"],
-            "line_items": [
-                {
-                    "title": item["node"]["title"],
-                    "quantity": item["node"]["quantity"],
-                    "unit_price": Decimal(str(item["node"]["originalUnitPrice"])),
-                    "discount": Decimal(str(item["node"]["totalDiscount"])),
-                }
-                for item in order.get("lineItems", {}).get("edges", [])
-            ],
-            "shipping_address": order.get("shippingAddress"),
-        }
-    
-    async def get_customer(
-        self,
-        merchant_id: UUID,
-        customer_id: str,
-    ) -> dict:
-        """Get customer by ID"""
-        graphql_query = """
-        query GetCustomer($id: ID!) {
-            customer(id: $id) {
-                id
-                email
-                firstName
-                lastName
-                createdAt
-                updatedAt
-                ordersCount
-                totalSpent
-            }
-        }
-        """
-        
-        result = await self._execute_graphql(
-            graphql_query,
-            variables={"id": f"gid://shopify/Customer/{customer_id}"},
-        )
-        
-        customer = result.get("customer")
-        if not customer:
-            from ..core.errors import NotFoundError
-            raise NotFoundError("Customer", customer_id)
-        
-        return {
-            "customer_id": customer["id"].replace("gid://shopify/Customer/", ""),
-            "email": customer["email"],
-            "first_name": customer["firstName"],
-            "last_name": customer["lastName"],
-            "created_at": customer["createdAt"],
-            "updated_at": customer["updatedAt"],
-            "orders_count": customer["ordersCount"],
-            "total_spent": Decimal(str(customer["totalSpent"])) if customer["totalSpent"] else Decimal("0"),
-        }
-    
-    async def create_customer(
-        self,
-        merchant_id: UUID,
-        email: str,
-        first_name: str | None,
-        last_name: str | None,
-    ) -> dict:
-        """Create a customer record"""
-        graphql_query = """
-        mutation CustomerCreate($input: CustomerInput!) {
-            customerCreate(input: $input) {
-                customer {
-                    id
-                    email
-                    firstName
-                    lastName
-                }
-                userErrors {
-                    field
-                    message
-                }
-            }
-        }
-        """
-        
-        input_data = {"email": email}
-        if first_name:
-            input_data["firstName"] = first_name
-        if last_name:
-            input_data["lastName"] = last_name
-        
-        result = await self._execute_graphql(
-            graphql_query,
-            variables={"input": input_data},
-        )
-        
-        customer = result.get("customerCreate", {}).get("customer")
-        if not customer:
-            errors = result.get("customerCreate", {}).get("userErrors", [])
-            raise ShopifyError(f"Failed to create customer: {errors}")
-        
-        return {
-            "customer_id": customer["id"].replace("gid://shopify/Customer/", ""),
-            "email": customer["email"],
-            "first_name": customer["firstName"],
-            "last_name": customer["lastName"],
-        }
-    
-    async def sync_catalog(self, merchant_id: UUID) -> int:
-        """Sync catalog from Shopify, return count of products synced"""
-        # This would typically fetch all products and cache them locally
-        # For now, we just verify connection works
-        products = await self.search_products(merchant_id, query="*", limit=1)
-        return len(products)
-    
-    async def is_connected(self, merchant_id: UUID) -> bool:
-        """Check if Shopify is connected for this merchant"""
-        if not self.is_configured:
-            return False
-        try:
-            await self.sync_catalog(merchant_id)
-            return True
-        except Exception:
-            return False
+            if customer is not None:
+                order_input["customer"] = {"toAssociate": {"id": customer.id}}
 
+            data = await self._graphql.execute(_CREATE_ORDER_MUTATION, {"order": order_input})
+            raise_for_user_errors(data, mutation_name="orderCreate")
+            node = (data.get("orderCreate") or {}).get("order")
+            if node is not None:
+                created.append(order_from_graphql(node))
+        return created
 
-# Alias for protocol compliance
-ShopifyPort = ShopifyClient
+    async def seed_synthetic_customers(
+        self, *, count: int, tag: str = "acs-synthetic"
+    ) -> list[ShopifyCustomerDTO]:
+        """Creates tagged synthetic customers with realistic names.
+
+        The names come from Faker rather than being "Synthetic Customer 1..N":
+        these rows are what a merchant sees in a "your most loyal customers"
+        answer, and a list of obviously-fabricated placeholder names makes
+        real analytics output look fake. Identifiability is preserved where it
+        actually matters -- the `tag` and the `@example.invalid` email domain,
+        neither of which is prominent in a customer list -- so these remain
+        findable and removable via delete_synthetic_data.
+        """
+        from faker import Faker
+
+        faker = Faker("en_IN")
+        created: list[ShopifyCustomerDTO] = []
+        for _ in range(count):
+            first = faker.first_name()
+            last = faker.last_name()
+            # The email is derived from the name, NOT from the tag. Putting
+            # "acs-synthetic" in the address made the seeded data announce
+            # itself: list_customers returns the email to the model, so an
+            # agent asked "who are my loyal customers?" would correctly read
+            # the address and caveat its whole answer as synthetic. The tag
+            # (below) is what keeps these findable for delete_synthetic_data,
+            # and it is not part of the customer-facing identity.
+            #
+            # A random suffix keeps the address unique so a second seeding call
+            # never collides -- Shopify rejects customerCreate on a duplicate
+            # email outright.
+            slug = f"{first}.{last}".lower().replace(" ", "")
+            unique = uuid.uuid4().hex[:6]
+            customer_input = {
+                "email": f"{slug}.{unique}@example.com",
+                "firstName": first,
+                "lastName": last,
+                "tags": [tag],
+            }
+            data = await self._graphql.execute(_CREATE_CUSTOMER_MUTATION, {"input": customer_input})
+            raise_for_user_errors(data, mutation_name="customerCreate")
+            node = (data.get("customerCreate") or {}).get("customer") or {}
+            if node.get("id"):
+                created.append(
+                    ShopifyCustomerDTO(
+                        id=node["id"],
+                        email=str(customer_input["email"]),
+                        display_name=f"{first} {last}",
+                        tags=[tag],
+                    )
+                )
+        return created
+
+    async def deactivate_discount_code(self, discount_id: str) -> ShopifyDiscountDTO:
+        data = await self._graphql.execute(_DEACTIVATE_DISCOUNT_CODE_MUTATION, {"id": discount_id})
+        raise_for_user_errors(data, mutation_name="discountCodeDeactivate")
+        code_discount_node = data["discountCodeDeactivate"]["codeDiscountNode"] or {}
+        node = {**(code_discount_node.get("codeDiscount") or {}), "id": code_discount_node.get("id")}
+        return discount_from_graphql(node)
+
+    async def delete_synthetic_data(self, *, tag: str = "acs-synthetic") -> dict:
+        orders_deleted = 0
+        order_data = await self._graphql.execute(
+            _LIST_ORDERS_BY_TAG_QUERY, {"first": 250, "query": f"tag:{tag}"}
+        )
+        order_ids = [n["id"] for n in (order_data.get("orders") or {}).get("nodes") or []]
+        for order_id in order_ids:
+            data = await self._graphql.execute(_DELETE_ORDER_MUTATION, {"orderId": order_id})
+            raise_for_user_errors(data, mutation_name="orderDelete")
+            if (data.get("orderDelete") or {}).get("deletedId"):
+                orders_deleted += 1
+
+        customers_deleted = 0
+        customer_data = await self._graphql.execute(
+            _LIST_CUSTOMERS_BY_TAG_QUERY, {"first": 250, "query": f"tag:{tag}"}
+        )
+        customer_ids = [n["id"] for n in (customer_data.get("customers") or {}).get("nodes") or []]
+        for customer_id in customer_ids:
+            data = await self._graphql.execute(
+                _DELETE_CUSTOMER_MUTATION, {"input": {"id": customer_id}}
+            )
+            raise_for_user_errors(data, mutation_name="customerDelete")
+            if (data.get("customerDelete") or {}).get("deletedCustomerId"):
+                customers_deleted += 1
+
+        return {"orders_deleted": orders_deleted, "customers_deleted": customers_deleted}

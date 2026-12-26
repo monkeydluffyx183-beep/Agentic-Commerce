@@ -1,297 +1,308 @@
-"""
-Demo Shopify data generator
+"""Dynamic demo catalog generator -- used ONLY when no real Shopify credentials
+are configured (config.shopify.is_configured is False), so the first vertical
+slice and the demo flow (prompt.md s59) are runnable before real Shopify
+credentials are provided, without ever faking the *integration boundary*.
 
-Provides a dynamically generated (Faker-backed) catalog when real Shopify
-credentials are not configured. Satisfies the exact same ShopifyPort interface.
+This module must never hardcode a specific winning product or special-case a
+query string (prompt.md s58: "Do NOT implement: if query contains 'hoodie':
+select product 123"). Every product is generated from Faker at process start
+with randomized attributes; search/filter logic is the exact same trusted code
+path (commerce/catalog.py) a real Shopify-backed run uses -- only the data
+source differs. DemoShopifyClient satisfies ShopifyPort so callers cannot tell
+the difference at the type level; shopify/client.py (the real Admin API
+client) is unaffected and is used automatically once SHOPIFY_SHOP_DOMAIN and
+SHOPIFY_ACCESS_TOKEN are set (see api/app/deps.py:get_shopify_port).
 """
+from __future__ import annotations
 
-import hashlib
-import os
 import random
-from datetime import datetime, timedelta
+import uuid
 from decimal import Decimal
-from typing import Any
-from uuid import UUID
 
-from ..core.protocols import ShopifyPort
+from faker import Faker
+
+from datetime import datetime, timedelta, timezone
+
+from agent_commerce.core.ports import (
+    ShopifyCustomerDTO,
+    ShopifyDiscountDTO,
+    ShopifyDraftOrderDTO,
+    ShopifyOrderDTO,
+    ShopifyProductDTO,
+    ShopifyVariantDTO,
+)
+
+_CATEGORIES = ["electronics", "clothing", "books", "home", "sports"]
+
+_ADJECTIVES = {
+    "clothing": ["Black", "Navy", "Grey", "Olive", "Charcoal", "White", "Maroon"],
+    "electronics": ["Wireless", "Portable", "Compact", "Smart", "Pro", "Lite"],
+    "books": ["Illustrated", "Annotated", "Pocket", "Deluxe", "Collector's"],
+    "home": ["Ceramic", "Bamboo", "Minimalist", "Rustic", "Modern"],
+    "sports": ["Pro", "Trail", "Endurance", "Lightweight", "All-Weather"],
+}
+
+_NOUNS = {
+    "clothing": ["Hoodie", "T-Shirt", "Jacket", "Joggers", "Sneakers", "Cap", "Sweater"],
+    "electronics": ["Earbuds", "Speaker", "Charger", "Power Bank", "Mouse", "Keyboard"],
+    "books": ["Novel", "Notebook", "Journal", "Cookbook", "Planner"],
+    "home": ["Mug", "Lamp", "Planter", "Cushion", "Candle"],
+    "sports": ["Water Bottle", "Yoga Mat", "Running Shoes", "Gym Bag", "Resistance Band"],
+}
+
+
+def _random_product(faker: Faker) -> ShopifyProductDTO:
+    category = random.choice(_CATEGORIES)
+    adjective = random.choice(_ADJECTIVES[category])
+    noun = random.choice(_NOUNS[category])
+    title = f"{adjective} {noun}"
+    price = Decimal(str(random.choice([399, 599, 799, 999, 1299, 1499, 1799, 1999, 2499, 2999, 4999, 5999])))
+    inventory = random.randint(0, 50)
+    product_id = f"gid://shopify/Product/{uuid.uuid4().hex}"
+    variant_id = f"gid://shopify/ProductVariant/{uuid.uuid4().hex}"
+    return ShopifyProductDTO(
+        id=product_id,
+        title=title,
+        description=faker.paragraph(nb_sentences=3),
+        vendor=faker.company(),
+        category=category,
+        tags=[category, adjective.lower(), noun.lower()],
+        status="active",
+        # Deterministic placeholder art keyed to the title, so demo mode
+        # exercises the same image-rendering path as a real store.
+        image_url=f"https://placehold.co/600x600/e4e4e7/52525b?text={title.replace(' ', '+')}",
+        image_alt=title,
+        online_store_url=None,
+        variants=[
+            ShopifyVariantDTO(
+                id=variant_id,
+                product_id=product_id,
+                title="Default",
+                sku=f"DEMO-{uuid.uuid4().hex[:8].upper()}",
+                price=price,
+                currency="INR",
+                inventory_quantity=inventory,
+                inventory_tracked=True,
+                available=inventory > 0,
+            )
+        ],
+        raw={"demo": True},
+    )
 
 
 class DemoShopifyClient:
-    """
-    Demo Shopify client with Faker-generated catalog
-    
-    Used when SHOPIFY_* credentials are not configured.
-    Generates realistic product data on-the-fly.
-    """
-    
-    # Predefined categories for realistic generation
-    CATEGORIES = [
-        "Apparel", "Electronics", "Home & Garden", "Sports", 
-        "Books", "Beauty", "Toys", "Food & Beverage"
-    ]
-    
-    PRODUCT_TEMPLATES = {
-        "Apparel": [
-            ("Classic Cotton T-Shirt", 299, "Comfortable everyday wear"),
-            ("Slim Fit Jeans", 1299, "Modern fit denim"),
-            ("Wool Blend Sweater", 2499, "Warm winter essential"),
-            ("Black Hoodie", 1899, "Casual streetwear"),
-            ("Running Shorts", 799, "Lightweight athletic wear"),
-        ],
-        "Electronics": [
-            ("Wireless Earbuds", 2999, "True wireless with charging case"),
-            ("USB-C Hub", 1499, "7-in-1 connectivity"),
-            ("Portable Charger", 1999, "10000mAh power bank"),
-            ("Smart Watch", 4999, "Fitness tracking and notifications"),
-            ("Bluetooth Speaker", 3499, "360-degree sound"),
-        ],
-        "Home & Garden": [
-            ("Ceramic Plant Pot", 599, "Handcrafted planter"),
-            ("LED Desk Lamp", 1299, "Adjustable brightness"),
-            ("Throw Pillow Set", 999, "Decorative cushions"),
-            ("Scented Candle", 499, "Soy wax blend"),
-            ("Wall Art Print", 799, "Abstract design"),
-        ],
-        "Sports": [
-            ("Yoga Mat", 899, "Non-slip exercise mat"),
-            ("Resistance Bands", 599, "Set of 5 strengths"),
-            ("Water Bottle", 399, "Insulated steel"),
-            ("Jump Rope", 299, "Speed rope for cardio"),
-            ("Foam Roller", 699, "Muscle recovery"),
-        ],
-    }
-    
-    VENDOR_NAMES = [
-        "Urban Style Co.", "TechGear", "HomeEssentials", "ActiveLife",
-        "GreenLeaf", "ModernLiving", "CraftMakers", "FitPro"
-    ]
-    
-    def __init__(self):
-        self._generated_products: dict[str, list[dict]] = {}
-    
-    def _generate_product_id(self, title: str, index: int) -> str:
-        """Generate deterministic product ID from title"""
-        hash_input = f"{title}_{index}_{os.urandom(8).hex()}"
-        return hashlib.md5(hash_input.encode()).hexdigest()[:14]
-    
-    def _generate_variant_id(self, product_id: str, variant: str) -> str:
-        """Generate deterministic variant ID"""
-        hash_input = f"{product_id}_{variant}"
-        return hashlib.md5(hash_input.encode()).hexdigest()[:14]
-    
-    def _generate_products(self, merchant_id: UUID) -> list[dict]:
-        """Generate demo product catalog"""
-        if merchant_id in self._generated_products:
-            return self._generated_products[merchant_id]
-        
-        products = []
-        now = datetime.utcnow()
-        
-        for category, templates in self.PRODUCT_TEMPLATES.items():
-            for i, (title, price, description) in enumerate(templates):
-                product_id = self._generate_product_id(title, i)
-                
-                variants = []
-                if category == "Apparel":
-                    # Multiple sizes/colors
-                    sizes = ["S", "M", "L", "XL"]
-                    colors = ["Black", "White", "Navy"]
-                    for size in sizes:
-                        for color in colors:
-                            variant_title = f"{size} / {color}"
-                            variants.append({
-                                "variant_id": self._generate_variant_id(product_id, variant_title),
-                                "product_id": product_id,
-                                "title": variant_title,
-                                "price": Decimal(str(price)),
-                                "compare_at_price": Decimal(str(int(price * 1.2))) if random.random() > 0.7 else None,
-                                "sku": f"{product_id.upper()}-{size}-{color.upper()[:3]}",
-                                "inventory_quantity": random.randint(10, 100),
-                                "available": True,
-                                "options": {"Size": size, "Color": color},
-                            })
-                else:
-                    # Single variant
-                    variants.append({
-                        "variant_id": self._generate_variant_id(product_id, "default"),
-                        "product_id": product_id,
-                        "title": "Default",
-                        "price": Decimal(str(price)),
-                        "compare_at_price": None,
-                        "sku": f"{product_id.upper()}-DEFAULT",
-                        "inventory_quantity": random.randint(20, 200),
-                        "available": True,
-                        "options": {},
-                    })
-                
-                products.append({
-                    "product_id": product_id,
-                    "title": title,
-                    "description": description,
-                    "vendor": random.choice(self.VENDOR_NAMES),
-                    "product_type": category,
-                    "tags": [category.lower(), "demo", f"under-{(price // 500 + 1) * 500}"],
-                    "images": [
-                        f"https://picsum.photos/seed/{product_id}/400/400.jpg"
-                    ],
-                    "variants": variants,
-                    "created_at": (now - timedelta(days=random.randint(1, 365))).isoformat(),
-                    "updated_at": now.isoformat(),
-                })
-        
-        self._generated_products[merchant_id] = products
-        return products
-    
+    """Implements ShopifyPort against an in-memory, Faker-generated catalog.
+    Seeded once per process (or via scripts/seed_demo.py's --count) -- never
+    regenerated per-request, so product/variant ids stay stable within a run."""
+
+    def __init__(self, *, product_count: int = 40, seed: int | None = None) -> None:
+        faker = Faker()
+        if seed is not None:
+            Faker.seed(seed)
+            random.seed(seed)
+        self._products: dict[str, ShopifyProductDTO] = {
+            p.id: p for p in (_random_product(faker) for _ in range(product_count))
+        }
+        self._draft_orders: dict[str, ShopifyDraftOrderDTO] = {}
+        self._orders: dict[str, ShopifyOrderDTO] = {}
+        self._customers: dict[str, ShopifyCustomerDTO] = {}
+        self._discounts: dict[str, ShopifyDiscountDTO] = {}
+
+    def _find_variant(self, variant_id: str) -> ShopifyVariantDTO | None:
+        for product in self._products.values():
+            for variant in product.variants:
+                if variant.id == variant_id:
+                    return variant
+        return None
+
     async def search_products(
-        self,
-        merchant_id: UUID,
-        query: str | None = None,
-        max_price: Decimal | None = None,
-        limit: int = 20,
-    ) -> list[dict]:
-        """Search products in demo catalog"""
-        products = self._generate_products(merchant_id)
-        
-        results = []
-        for product in products:
-            # Filter by query
-            if query and query != "*":
-                query_lower = query.lower().strip('"')
-                searchable = f"{product['title']} {product['description']} {product['product_type']} {' '.join(product['tags'])}".lower()
-                if query_lower not in searchable:
-                    continue
-            
-            # Filter by max price (check cheapest variant)
-            if max_price:
-                min_price = min(v["price"] for v in product["variants"])
-                if min_price > max_price:
-                    continue
-            
-            results.append(product)
-            
-            if len(results) >= limit:
-                break
-        
-        return results
-    
-    async def get_product(self, merchant_id: UUID, product_id: str) -> dict:
-        """Get product by ID"""
-        products = self._generate_products(merchant_id)
-        for product in products:
-            if product["product_id"] == product_id:
-                return product
-        
-        from ..core.errors import NotFoundError
-        raise NotFoundError("Product", product_id)
-    
-    async def get_inventory(
-        self,
-        merchant_id: UUID,
-        variant_ids: list[str],
-    ) -> dict[str, int]:
-        """Get inventory levels for variants"""
-        products = self._generate_products(merchant_id)
-        inventory = {}
-        
-        for product in products:
-            for variant in product["variants"]:
-                if variant["variant_id"] in variant_ids:
-                    inventory[variant["variant_id"]] = variant["inventory_quantity"]
-        
-        return inventory
-    
-    async def create_draft_order(
-        self,
-        merchant_id: UUID,
-        user_id: UUID,
-        line_items: list[dict],
-        currency: str,
-    ) -> dict:
-        """Create a draft order for checkout (demo mode)"""
-        products = self._generate_products(merchant_id)
-        
-        # Find variants and build order
-        order_items = []
+        self, *, query: str | None = None, category: str | None = None, limit: int = 20
+    ) -> list[ShopifyProductDTO]:
+        results = list(self._products.values())
+        if query:
+            q = query.lower()
+            results = [
+                p
+                for p in results
+                if q in p.title.lower() or any(q in tag for tag in p.tags) or q in (p.description or "").lower()
+            ]
+        if category:
+            results = [p for p in results if p.category == category]
+        return results[:limit]
+
+    async def get_product(self, product_id: str) -> ShopifyProductDTO | None:
+        return self._products.get(product_id)
+
+    async def get_inventory(self, variant_id: str) -> int | None:
+        variant = self._find_variant(variant_id)
+        return variant.inventory_quantity if variant else None
+
+    async def create_draft_order(self, *, lines: list[tuple[str, int]], currency: str) -> ShopifyDraftOrderDTO:
+        draft_id = f"gid://shopify/DraftOrder/{uuid.uuid4().hex}"
+        line_items = []
         subtotal = Decimal("0")
-        
-        for item in line_items:
-            for product in products:
-                for variant in product["variants"]:
-                    if variant["variant_id"] == item["variant_id"]:
-                        quantity = item.get("quantity", 1)
-                        total = variant["price"] * quantity
-                        order_items.append({
-                            "variant_id": variant["variant_id"],
-                            "product_id": variant["product_id"],
-                            "title": f"{product['title']} - {variant['title']}",
-                            "quantity": quantity,
-                            "unit_price": variant["price"],
-                            "total_price": total,
-                        })
-                        subtotal += total
-                        break
-        
-        tax = subtotal * Decimal("0.18")  # 18% GST
-        total = subtotal + tax
-        
-        return {
-            "draft_order_id": f"draft_{hashlib.md5(os.urandom(16)).hexdigest()[:12]}",
-            "name": f"#DEMO-{random.randint(1000, 9999)}",
-            "subtotal": subtotal,
-            "total": total,
-            "tax": tax,
-            "currency": currency,
-            "line_items": order_items,
-        }
-    
-    async def complete_draft_order(
+        for variant_id, qty in lines:
+            variant = self._find_variant(variant_id)
+            price = variant.price if variant else Decimal("0")
+            line_items.append({"shopify_variant_id": variant_id, "quantity": qty, "unit_price": price})
+            subtotal += price * qty
+        total = subtotal
+        draft = ShopifyDraftOrderDTO(
+            id=draft_id, status="open", subtotal=subtotal, tax=Decimal("0"), shipping=Decimal("0"),
+            total=total, currency=currency, invoice_url=None, line_items=line_items,
+        )
+        self._draft_orders[draft_id] = draft
+        return draft
+
+    async def get_draft_order(self, draft_order_id: str) -> ShopifyDraftOrderDTO | None:
+        existing = self._draft_orders.get(draft_order_id)
+        if existing is None:
+            return None
+        line_items = []
+        subtotal = Decimal("0")
+        for line in existing.line_items:
+            variant = self._find_variant(line["shopify_variant_id"])
+            price = variant.price if variant else line["unit_price"]
+            line_items.append({**line, "unit_price": price})
+            subtotal += price * line["quantity"]
+        refreshed = ShopifyDraftOrderDTO(
+            id=existing.id, status=existing.status, subtotal=subtotal, tax=existing.tax,
+            shipping=existing.shipping, total=subtotal + existing.tax + existing.shipping,
+            currency=existing.currency, invoice_url=existing.invoice_url, line_items=line_items,
+        )
+        self._draft_orders[draft_order_id] = refreshed
+        return refreshed
+
+    async def complete_draft_order(self, draft_order_id: str) -> ShopifyOrderDTO:
+        draft = self._draft_orders[draft_order_id]
+        order_id = f"gid://shopify/Order/{uuid.uuid4().hex}"
+        order = ShopifyOrderDTO(
+            id=order_id, name=f"#{uuid.uuid4().hex[:6].upper()}", financial_status="paid",
+            fulfillment_status=None, total=draft.total, currency=draft.currency, line_items=draft.line_items,
+        )
+        self._orders[order_id] = order
+        return order
+
+    async def get_order(self, order_id: str) -> ShopifyOrderDTO | None:
+        return self._orders.get(order_id)
+
+    async def create_customer(self, *, email: str, display_name: str | None = None) -> str | None:
+        """Demo mode has no real store to create a customer in. Returns None
+        rather than a fabricated gid -- an invented Shopify id stored on a User
+        row would be a lie the rest of the system might later trust."""
+        return None
+
+    def verify_webhook(self, body: bytes, hmac_header: str) -> bool:
+        # Demo mode never receives real Shopify webhooks.
+        return False
+
+    async def list_orders(self, *, since: str | None = None, limit: int = 100) -> list[ShopifyOrderDTO]:
+        orders = list(self._orders.values())
+        if since:
+            orders = [o for o in orders if (o.created_at or "") >= since]
+        orders.sort(key=lambda o: o.created_at or "", reverse=True)
+        return orders[:limit]
+
+    async def list_customers(self, *, limit: int = 100) -> list[ShopifyCustomerDTO]:
+        customers = sorted(self._customers.values(), key=lambda c: c.total_spent, reverse=True)
+        return customers[:limit]
+
+    async def create_discount_code(
         self,
-        merchant_id: UUID,
-        draft_order_id: str,
-    ) -> dict:
-        """Complete a draft order to create a real order (demo mode)"""
-        return {
-            "order_id": f"order_{hashlib.md5(os.urandom(16)).hexdigest()[:12]}",
-            "status": "confirmed",
-            "total": None,  # Will be set from checkout
-            "currency": "INR",
-        }
-    
-    async def get_order(self, merchant_id: UUID, order_id: str) -> dict:
-        """Get order by ID (demo mode)"""
-        from ..core.errors import NotFoundError
-        raise NotFoundError("Order", order_id)
-    
-    async def get_customer(
-        self,
-        merchant_id: UUID,
-        customer_id: str,
-    ) -> dict:
-        """Get customer by ID (demo mode)"""
-        from ..core.errors import NotFoundError
-        raise NotFoundError("Customer", customer_id)
-    
-    async def create_customer(
-        self,
-        merchant_id: UUID,
-        email: str,
-        first_name: str | None,
-        last_name: str | None,
-    ) -> dict:
-        """Create a customer record (demo mode)"""
-        return {
-            "customer_id": f"cust_{hashlib.md5(email.encode()).hexdigest()[:12]}",
-            "email": email,
-            "first_name": first_name or "",
-            "last_name": last_name or "",
-        }
-    
-    async def sync_catalog(self, merchant_id: UUID) -> int:
-        """Sync catalog from Shopify, return count of products synced"""
-        products = self._generate_products(merchant_id)
-        return len(products)
-    
-    async def is_connected(self, merchant_id: UUID) -> bool:
-        """Check if Shopify is connected for this merchant"""
-        # Demo client is always "connected"
-        return True
+        *,
+        title: str,
+        code: str,
+        percentage,
+        customer_ids: list[str] | None = None,
+    ) -> ShopifyDiscountDTO:
+        discount_id = f"gid://shopify/DiscountCodeNode/{uuid.uuid4().hex}"
+        discount = ShopifyDiscountDTO(id=discount_id, code=code, title=title, status="active")
+        self._discounts[discount_id] = discount
+        return discount
+
+    async def seed_synthetic_orders(
+        self, *, count: int, tag: str = "acs-synthetic"
+    ) -> list[ShopifyOrderDTO]:
+        """Fabricates historical orders against synthetic (or existing) demo
+        customers so growth analytics has something realistic to compute
+        against. Every order carries `tag` in its `tags` list so a caller can
+        tell seeded history apart from anything created by a real checkout."""
+        created: list[ShopifyOrderDTO] = []
+        customer_pool = list(self._customers.values())
+        if not customer_pool:
+            customer_pool = await self.seed_synthetic_customers(count=max(3, count // 3), tag=tag)
+        for _ in range(count):
+            customer = random.choice(customer_pool)
+            product = random.choice(list(self._products.values()))
+            variant = product.variants[0]
+            qty = random.randint(1, 3)
+            total = variant.price * qty
+            order_id = f"gid://shopify/Order/{uuid.uuid4().hex}"
+            days_ago = random.randint(0, 89)
+            created_at = (datetime.now(timezone.utc) - timedelta(days=days_ago)).isoformat()
+            order = ShopifyOrderDTO(
+                id=order_id,
+                name=f"#{uuid.uuid4().hex[:6].upper()}",
+                financial_status="paid",
+                fulfillment_status="fulfilled",
+                total=total,
+                currency="INR",
+                customer_id=customer.id,
+                created_at=created_at,
+                tags=[tag],
+                line_items=[
+                    {"shopify_variant_id": variant.id, "quantity": qty, "unit_price": variant.price}
+                ],
+            )
+            self._orders[order_id] = order
+            existing = self._customers[customer.id]
+            self._customers[customer.id] = ShopifyCustomerDTO(
+                id=existing.id,
+                email=existing.email,
+                display_name=existing.display_name,
+                orders_count=existing.orders_count + 1,
+                total_spent=existing.total_spent + total,
+                currency=existing.currency,
+                tags=existing.tags,
+            )
+            created.append(order)
+        return created
+
+    async def seed_synthetic_customers(
+        self, *, count: int, tag: str = "acs-synthetic"
+    ) -> list[ShopifyCustomerDTO]:
+        created: list[ShopifyCustomerDTO] = []
+        faker = Faker()
+        for _ in range(count):
+            customer_id = f"gid://shopify/Customer/{uuid.uuid4().hex}"
+            customer = ShopifyCustomerDTO(
+                id=customer_id,
+                email=faker.unique.email(),
+                display_name=faker.name(),
+                orders_count=0,
+                total_spent=Decimal("0"),
+                currency="INR",
+                tags=[tag],
+            )
+            self._customers[customer_id] = customer
+            created.append(customer)
+        return created
+
+    async def deactivate_discount_code(self, discount_id: str) -> ShopifyDiscountDTO:
+        existing = self._discounts.get(discount_id)
+        if existing is None:
+            raise KeyError(discount_id)
+        deactivated = ShopifyDiscountDTO(
+            id=existing.id, code=existing.code, title=existing.title, status="expired"
+        )
+        self._discounts[discount_id] = deactivated
+        return deactivated
+
+    async def delete_synthetic_data(self, *, tag: str = "acs-synthetic") -> dict:
+        order_ids = [oid for oid, o in self._orders.items() if tag in o.tags]
+        for oid in order_ids:
+            del self._orders[oid]
+        customer_ids = [cid for cid, c in self._customers.items() if tag in c.tags]
+        for cid in customer_ids:
+            del self._customers[cid]
+        return {"orders_deleted": len(order_ids), "customers_deleted": len(customer_ids)}
