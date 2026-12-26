@@ -1,109 +1,120 @@
+"""Exception hierarchy for the Agent Commerce SDK.
+
+Route all error handling through these types so API/MCP layers can map them to
+consistent HTTP/MCP error responses without inspecting arbitrary exceptions.
 """
-Exception hierarchy for Agent Commerce SDK
-"""
+from __future__ import annotations
 
 
 class AgentCommerceError(Exception):
-    """Base exception for all Agent Commerce errors"""
-    
-    def __init__(self, message: str, code: str = "agent_commerce_error", metadata: dict | None = None):
+    """Base class for all SDK errors."""
+
+    code: str = "internal_error"
+
+    def __init__(self, message: str, **context: object) -> None:
+        super().__init__(message)
         self.message = message
-        self.code = code
-        self.metadata = metadata or {}
-        super().__init__(self.message)
-
-
-class ConfigurationError(AgentCommerceError):
-    """Configuration or environment error"""
-    
-    def __init__(self, message: str, missing_var: str | None = None):
-        metadata = {"missing_var": missing_var} if missing_var else {}
-        super().__init__(message, code="configuration_error", metadata=metadata)
-
-
-class AuthenticationError(AgentCommerceError):
-    """Authentication failure"""
-    
-    def __init__(self, message: str = "Authentication required"):
-        super().__init__(message, code="authentication_error")
-
-
-class AuthorizationError(AgentCommerceError):
-    """Authorization failure - user lacks permission"""
-    
-    def __init__(self, message: str = "Access denied", required_scope: str | None = None):
-        metadata = {"required_scope": required_scope} if required_scope else {}
-        super().__init__(message, code="authorization_error", metadata=metadata)
+        self.context = context
 
 
 class NotFoundError(AgentCommerceError):
-    """Resource not found"""
-    
-    def __init__(self, resource_type: str, resource_id: str):
-        message = f"{resource_type} not found: {resource_id}"
-        metadata = {"resource_type": resource_type, "resource_id": resource_id}
-        super().__init__(message, code="not_found", metadata=metadata)
-
-
-class ConflictError(AgentCommerceError):
-    """Resource conflict - e.g., duplicate idempotency key with different payload"""
-    
-    def __init__(self, message: str, existing_resource: dict | None = None):
-        metadata = {"existing_resource": existing_resource} if existing_resource else {}
-        super().__init__(message, code="conflict", metadata=metadata)
+    code = "not_found"
 
 
 class ValidationError(AgentCommerceError):
-    """Input validation failed"""
-    
-    def __init__(self, message: str, field: str | None = None, details: list | None = None):
-        metadata = {}
-        if field:
-            metadata["field"] = field
-        if details:
-            metadata["details"] = details
-        super().__init__(message, code="validation_error", metadata=metadata)
+    code = "validation_error"
 
 
-class PaymentError(AgentCommerceError):
-    """Payment processing error"""
-    
-    def __init__(self, message: str, razorpay_code: str | None = None):
-        metadata = {"razorpay_code": razorpay_code} if razorpay_code else {}
-        super().__init__(message, code="payment_error", metadata=metadata)
+class AuthorizationError(AgentCommerceError):
+    """Raised when a request is authenticated but not permitted (scope, ownership, policy)."""
+
+    code = "authorization_error"
 
 
-class PolicyViolationError(AgentCommerceError):
-    """Policy evaluation denied the action"""
-    
-    def __init__(self, message: str, rule_id: str | None = None, decision: str | None = None):
-        metadata = {}
-        if rule_id:
-            metadata["rule_id"] = rule_id
-        if decision:
-            metadata["decision"] = decision
-        super().__init__(message, code="policy_violation", metadata=metadata)
+class OwnershipError(AuthorizationError):
+    """Raised when a resource does not belong to the requesting user/agent."""
+
+    code = "ownership_error"
 
 
-class ShopifyError(AgentCommerceError):
-    """Shopify API error"""
-    
-    def __init__(self, message: str, status_code: int | None = None, graphql_errors: list | None = None):
-        metadata = {}
-        if status_code:
-            metadata["status_code"] = status_code
-        if graphql_errors:
-            metadata["graphql_errors"] = graphql_errors
-        super().__init__(message, code="shopify_error", metadata=metadata)
+class ScopeError(AuthorizationError):
+    """Raised when the agent grant lacks a required scope."""
+
+    code = "scope_error"
 
 
-class RazorpayError(AgentCommerceError):
-    """Razorpay API error"""
-    
-    def __init__(self, message: str, status_code: int | None = None, razorpay_code: str | None = None):
-        metadata = {}
-        if status_code:
-            metadata["status_code"] = status_code
-        if razorpay_code:
-            metadata["razorpay_code"] = razorpay_code
-        super().__init__(message, code="razorpay_error", metadata=metadata)
+class PolicyDeniedError(AuthorizationError):
+    """Raised when the deterministic policy engine returns DENY."""
+
+    code = "policy_denied"
+
+
+class ApprovalRequiredError(AgentCommerceError):
+    """Raised when an action requires explicit user approval before proceeding."""
+
+    code = "approval_required"
+
+
+class ApprovalInvalidatedError(AgentCommerceError):
+    """Raised when a checkout's state changed since approval was granted."""
+
+    code = "approval_invalidated"
+
+
+class InvalidStateTransitionError(AgentCommerceError):
+    code = "invalid_state_transition"
+
+
+class IdempotencyConflictError(AgentCommerceError):
+    """Raised when a repeated request's payload hash does not match the original."""
+
+    code = "idempotency_conflict"
+
+
+class ExternalServiceError(AgentCommerceError):
+    """Base for errors surfaced by Shopify/Razorpay."""
+
+    code = "external_service_error"
+
+
+class ShopifyAPIError(ExternalServiceError):
+    code = "shopify_api_error"
+
+
+class ShopifyAuthError(ShopifyAPIError):
+    code = "shopify_auth_error"
+
+
+class ShopifyProtectedDataError(ShopifyAPIError):
+    """Shopify refused access to Order/DraftOrder/Customer.
+
+    Distinct from ShopifyAuthError: the token is valid and correctly scoped.
+    What is missing is the app's "Protected customer data" approval, which is a
+    separate setting -- so the remedy is a dashboard toggle, not new credentials.
+    """
+
+    code = "shopify_protected_data_not_approved"
+
+
+class RazorpayAPIError(ExternalServiceError):
+    code = "razorpay_api_error"
+
+
+class WebhookVerificationError(AgentCommerceError):
+    code = "webhook_verification_error"
+
+
+class ConfigurationError(AgentCommerceError):
+    """Raised when required configuration/credentials are missing."""
+
+    code = "configuration_error"
+
+
+class ToolNotAllowedError(AgentCommerceError):
+    """Raised when an agent/LLM attempts to invoke a tool outside the allowlist."""
+
+    code = "tool_not_allowed"
+
+
+class AgentStepLimitExceededError(AgentCommerceError):
+    code = "agent_step_limit_exceeded"

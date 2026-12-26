@@ -1,80 +1,79 @@
-```
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
 # Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-*.egg-info/
-.installed.cfg
-*.egg
-
-# Virtual environments
-venv/
-env/
-ENV/
 .venv/
-.env/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
 
-# IDE
+# Node / Next.js
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+node_modules/
+
+# Editors / OS
 .vscode/
 .idea/
-*.swp
-*.swo
-*.tmp
+.DS_Store
+Thumbs.db
 
 # Logs
 *.log
 
-# Environment variables
-.env
-.env.local
-*.env.*
-
-# Coverage
+# Test / coverage artifacts (pytest-cov is a dev dependency)
 .coverage
-coverage/
+.coverage.*
+coverage.xml
 htmlcov/
+.tox/
+.nox/
 
-# Testing
-.pytest_cache/
+# Type-checker caches
 .mypy_cache/
-.hypothesis/
+.dmypy.json
+dmypy.json
+.pyre/
+.pytype/
 
-# Distribution / packaging
-.Python
-build/
-develop-eggs/
+# Local databases / dumps -- never commit real store or payment data
+*.sqlite
+*.sqlite3
+*.db
+*.dump
+*.sql.gz
+
+# Build output
 dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-pip-wheel-metadata/
-share/python-wheels/
-*.egg-info/
-.installed.cfg
-*.egg
-MANIFEST
+build/
+*.whl
 
-# System
-.DS_Store
-Thumbs.db
-```
+# Agent / editor scratch
+.claude/
+*.orig
+*.rej
+*.bak
+*~
+.swp
+.swo
+
+# Secrets, belt-and-braces. `.env` is matched above; these catch common
+# variants and any credential file that lands here by accident.
+*.pem
+*.key
+*.p12
+*.pfx
+secrets.json
+credentials.json
+service-account*.json
+
+# Local-only notes (original hackathon brief, not part of the deliverable)
+.local-notes/
+prompt.md

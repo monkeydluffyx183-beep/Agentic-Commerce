@@ -1,0 +1,40 @@
+message,intent
+Where is my order right now?,order_tracking
+Has my parcel shipped yet?,order_tracking
+When will my package arrive?,order_tracking
+Can you track my order for me?,order_tracking
+My payment keeps failing at checkout,payment_failed
+The payment shows unsuccessful every time I try,payment_failed
+Why was my payment declined?,payment_failed
+I want my money back for this order,refund_request
+Please refund my payment to my card,refund_request
+When will I get my refund?,refund_request
+The item arrived broken and cracked,damaged_or_missing_item
+My delivery is missing one item,damaged_or_missing_item
+The bottle arrived damaged in a torn package,damaged_or_missing_item
+How do I return this product?,return_or_exchange
+I want to exchange this for a bigger size,return_or_exchange
+Can I swap this colour for another one?,return_or_exchange
+Is this hoodie available in medium size?,product_question
+Does this come with a warranty?,product_question
+What material is this shirt made of?,product_question
+My delivery is late by three days,delivery_delay
+My parcel is stuck in transit,delivery_delay
+It has been a week and nothing has arrived,delivery_delay
+How do I change my delivery address?,account_question
+I forgot my password and need to reset it,account_question
+How can I delete my account?,account_question
+Your delivery agent was very rude to me,complaint
+Terrible service from your support team,complaint
+I want to complain about how your staff treated me,complaint
+Thank you so much for the great service!,praise
+"Excellent quality and fast delivery, thank you!",praise
+"Really happy with my purchase, wonderful experience",praise
+"Hello good morning, how are you?",social
+"Hi there, I have a question",social
+Good evening everyone,social
+I will file a chargeback if this is not refunded,legal_or_dispute
+My lawyer will be contacting you about this,legal_or_dispute
+I had an allergic reaction to this cream,safety_or_medical
+My child got sick after using this product,safety_or_medical
+This product caused me injury and I saw a doctor,safety_or_medical

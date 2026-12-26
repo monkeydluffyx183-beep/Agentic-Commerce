@@ -1,214 +1,94 @@
+"""Resolve a bearer credential to a RequestContext, and enforce scope/ownership.
+
+This is the security boundary described in prompt.md s16/s17/s34: every MCP or
+API request must resolve user_id/agent_id/merchant_id/scopes from a verified
+AgentSession row -- never from a client-supplied header. `require_scope` and
+`require_ownership` are called by commerce/* before touching any resource.
 """
-Agent grant management
+from __future__ import annotations
 
-Handles delegated authorization - granting agents permission to act on behalf of users.
-Mechanically issues AgentGrant records that bind user_id -> agent_id with specific scopes.
-"""
+import hashlib
+import secrets
+from datetime import UTC, datetime
 
-from datetime import datetime, timezone
-from typing import Optional
-from uuid import UUID, uuid4
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..core.errors import AuthorizationError, NotFoundError, ValidationError
-from ..core.types import PolicyDecisionStatus
-
-
-class AgentGrant:
-    """Delegated authorization grant"""
-    
-    def __init__(
-        self,
-        grant_id: UUID,
-        user_id: UUID,
-        agent_id: UUID,
-        merchant_id: UUID,
-        scopes: list[str],
-        created_at: datetime,
-        expires_at: Optional[datetime] = None,
-        metadata: Optional[dict] = None,
-    ):
-        self.grant_id = grant_id
-        self.user_id = user_id
-        self.agent_id = agent_id
-        self.merchant_id = merchant_id
-        self.scopes = scopes
-        self.created_at = created_at
-        self.expires_at = expires_at
-        self.metadata = metadata or {}
-    
-    @property
-    def is_valid(self) -> bool:
-        """Check if grant is still valid"""
-        if self.expires_at and datetime.now(timezone.utc) > self.expires_at:
-            return False
-        return True
-    
-    @property
-    def has_approval_decide_scope(self) -> bool:
-        """Check if grant has approval:decide scope"""
-        return "approval:decide" in self.scopes
+from agent_commerce.core.errors import AuthorizationError, OwnershipError, ScopeError
+from agent_commerce.core.types import AgentGrantStatus, RequestContext, Scope
+from agent_commerce.db.models import AgentGrant, AgentSession
 
 
-class GrantService:
-    """
-    Agent grant management service
-    
-    - Issues grants binding user_id -> agent_id with scopes
-    - Customers can only be assigned agents by admin
-    - approval:decide scope is never granted to customer-assigned agents
-    """
-    
-    # Default scopes for shopper agents
-    SHOPPER_SCOPES = [
-        "catalog:read",
-        "inventory:read",
-        "cart:write",
-        "checkout:create",
-        "payment:request",
-        "order:read",
-        "approval:read",
-    ]
-    
-    # Growth agent scopes (disjoint from shopper)
-    GROWTH_SCOPES = [
-        "analytics:read",
-        "campaign:write",
-        "data:seed_write",
-    ]
-    
-    def __init__(self, db_session=None):
-        self.db = db_session
-        self._grants: dict[str, AgentGrant] = {}  # In-memory for demo
-    
-    async def create_grant(
-        self,
-        user_id: UUID,
-        agent_id: UUID,
-        merchant_id: UUID,
-        scopes: Optional[list[str]] = None,
-        agent_kind: str = "shopper",
-    ) -> AgentGrant:
-        """Create a new agent grant"""
-        # Validate scopes based on agent kind
-        if scopes is None:
-            if agent_kind == "shopper":
-                scopes = self.SHOPPER_SCOPES.copy()
-            elif agent_kind == "merchant_companion":
-                scopes = self.GROWTH_SCOPES.copy()
-            else:
-                raise ValidationError(f"Unknown agent kind: {agent_kind}")
-        
-        # Security: Never grant approval:decide to customer-assigned agents
-        # This is enforced at grant creation time
-        if "approval:decide" in scopes and agent_kind == "shopper":
-            raise AuthorizationError(
-                "approval:decide scope cannot be granted to shopper agents"
-            )
-        
-        now = datetime.now(timezone.utc)
-        grant_id = uuid4()
-        
-        grant = AgentGrant(
-            grant_id=grant_id,
-            user_id=user_id,
-            agent_id=agent_id,
-            merchant_id=merchant_id,
-            scopes=scopes,
-            created_at=now,
-            expires_at=None,  # No expiry by default
-            metadata={"agent_kind": agent_kind},
-        )
-        
-        self._grants[str(grant_id)] = grant
-        return grant
-    
-    async def get_by_id(self, grant_id: UUID) -> AgentGrant:
-        """Get grant by ID"""
-        grant = self._grants.get(str(grant_id))
-        if not grant:
-            raise NotFoundError("Grant", str(grant_id))
-        
-        if not grant.is_valid:
-            raise AuthorizationError("Grant has expired")
-        
-        return grant
-    
-    async def get_grant_for_agent_and_user(
-        self,
-        agent_id: UUID,
-        user_id: UUID,
-    ) -> Optional[AgentGrant]:
-        """Get active grant for specific agent-user pair"""
-        for grant in self._grants.values():
-            if grant.agent_id == agent_id and grant.user_id == user_id:
-                if grant.is_valid:
-                    return grant
-        return None
-    
-    async def revoke_grant(self, grant_id: UUID) -> None:
-        """Revoke a grant"""
-        grant = await self.get_by_id(grant_id)
-        grant.expires_at = datetime.now(timezone.utc)
-        self._grants[str(grant_id)] = grant
-    
-    async def list_grants(
-        self,
-        user_id: Optional[UUID] = None,
-        agent_id: Optional[UUID] = None,
-        merchant_id: Optional[UUID] = None,
-    ) -> list[AgentGrant]:
-        """List grants with optional filters"""
-        grants = list(self._grants.values())
-        
-        if user_id:
-            grants = [g for g in grants if g.user_id == user_id]
-        if agent_id:
-            grants = [g for g in grants if g.agent_id == agent_id]
-        if merchant_id:
-            grants = [g for g in grants if g.merchant_id == merchant_id]
-        
-        return [g for g in grants if g.is_valid]
+def _hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-class RequestContext:
-    """Request context resolved from grant"""
-    
-    def __init__(
-        self,
-        user_id: UUID,
-        merchant_id: UUID,
-        agent_id: Optional[UUID],
-        session_id: str,
-        scopes: list[str],
-        idempotency_key: Optional[str] = None,
-    ):
-        self.user_id = user_id
-        self.merchant_id = merchant_id
-        self.agent_id = agent_id
-        self.session_id = session_id
-        self.scopes = scopes
-        self.idempotency_key = idempotency_key
+def generate_session_token() -> str:
+    return secrets.token_urlsafe(32)
+
+
+async def create_agent_session(session: AsyncSession, *, agent_grant_id: str) -> tuple[AgentSession, str]:
+    token = generate_session_token()
+    record = AgentSession(agent_grant_id=agent_grant_id, token_hash=_hash_token(token))
+    session.add(record)
+    await session.flush()
+    return record, token
 
 
 async def resolve_request_context(
-    grant: AgentGrant,
-    session_id: str,
-    idempotency_key: Optional[str] = None,
+    session: AsyncSession, *, session_token: str, request_id: str
 ) -> RequestContext:
-    """
-    Resolve request context from a grant
-    
-    This is the core identity resolution function - sets user_id from grant.user_id
-    so each customer's carts, checkouts, approvals are isolated.
-    """
-    if not grant.is_valid:
-        raise AuthorizationError("Grant is not valid")
-    
+    """The single entry point for turning a bearer token into a trusted identity.
+    Raises AuthorizationError for any invalid/expired/revoked credential -- never
+    returns a partially-resolved context."""
+    token_hash = _hash_token(session_token)
+    agent_session = await session.scalar(
+        select(AgentSession).where(AgentSession.token_hash == token_hash)
+    )
+    if agent_session is None or agent_session.revoked_at is not None:
+        raise AuthorizationError("invalid or revoked session token")
+
+    grant = await session.get(AgentGrant, agent_session.agent_grant_id)
+    if grant is None:
+        raise AuthorizationError("agent grant not found for session")
+    if grant.status != AgentGrantStatus.ACTIVE:
+        raise AuthorizationError(f"agent grant is {grant.status.value}, not active")
+    if grant.expires_at is not None and grant.expires_at < datetime.now(UTC):
+        raise AuthorizationError("agent grant has expired")
+
+    agent_session.last_seen_at = datetime.now(UTC)
+
     return RequestContext(
         user_id=grant.user_id,
-        merchant_id=grant.merchant_id,
         agent_id=grant.agent_id,
-        session_id=session_id,
-        scopes=grant.scopes,
-        idempotency_key=idempotency_key,
+        merchant_id=grant.merchant_id,
+        agent_grant_id=grant.id,
+        scopes=frozenset(Scope(s) for s in grant.scopes),
+        session_id=agent_session.id,
+        request_id=request_id,
     )
+
+
+def require_scope(ctx: RequestContext, scope: Scope) -> None:
+    if scope not in ctx.scopes:
+        raise ScopeError(f"missing required scope {scope.value}", required_scope=scope.value)
+
+
+def require_ownership(
+    requesting_user_id: str, *, resource_user_id: str, resource_type: str, resource_id: str
+) -> None:
+    """The check preventing user A's agent from touching user B's resources
+    (prompt.md s17/s56). Every commerce/* function that loads a Cart/Checkout/
+    Order by id must call this immediately after the load.
+
+    Takes a plain user_id rather than a full RequestContext: dashboard routes
+    resolve identity from the human user's session cookie (api/app/deps.py:
+    current_user), which has no agent_id/scopes/session_id to construct a
+    RequestContext from, but still needs the identical ownership check an MCP
+    agent call uses. Pass `ctx.user_id` from agent call sites."""
+    if resource_user_id != requesting_user_id:
+        raise OwnershipError(
+            f"{resource_type} {resource_id} does not belong to user {requesting_user_id}",
+            resource_type=resource_type,
+            resource_id=resource_id,
+        )
